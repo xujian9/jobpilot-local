@@ -298,7 +298,8 @@ def cmd_auto(args: argparse.Namespace, resume: bool = False) -> int:
             if not adapter.ensure_login(wait_seconds=args.login_wait):
                 return 1
             if resume:
-                result = workflow.run(thread_id, resume=True)
+                payload = {"action": "reject"} if getattr(args, "reject", False) else {"action": "continue"}
+                result = workflow.run(thread_id, resume=True, resume_payload=payload)
             else:
                 keywords = args.keywords or profile_row["keywords"]
                 if not keywords:
@@ -337,6 +338,14 @@ def cmd_auto(args: argparse.Namespace, resume: bool = False) -> int:
         f"今日累计：浏览 {stats['scanned_count']} | 投递 {stats['applied_count']} | "
         f"回复 {stats['replied_count']} | 状态 {stats['state']}"
     )
+    if result["interrupted"] and "review" in (result.get("next") or []):
+        cur = state.get("current") or {}
+        print("\n[待验收] 首次真实投递已发出，请到浏览器会话核对话术气泡：")
+        print(f"  公司/岗位 : {cur.get('company_name') or '-'} / {cur.get('job_title') or '-'}")
+        print(f"  话术      : {cur.get('greeting') or '-'}")
+        print(f"  详情链接  : {cur.get('detail_url') or '-'}")
+        print("  已送达    : python main.py --continue")
+        print("  未送达    : python main.py --continue --reject   # 回滚状态并扣减今日投递计数")
     print("=" * 78)
     return 2 if result["interrupted"] else 0
 
@@ -499,7 +508,7 @@ def cmd_status(_: argparse.Namespace) -> int:
 
     print("\n=== 岗位库 ===")
     print(f"总记录数   : {db.count_jobs()}")
-    for status in ("scanned", "skipped", "dry_run", "applied", "replied", "interview"):
+    for status in ("scanned", "skipped", "dry_run", "applied", "apply_failed", "replied", "interview"):
         n = db.count_jobs(status)
         if n:
             print(f"  {status:<10}: {n}")
@@ -510,6 +519,15 @@ def cmd_status(_: argparse.Namespace) -> int:
         f"浏览 {stats['scanned_count']} | 投递 {stats['applied_count']} | "
         f"回复 {stats['replied_count']} | 状态 {stats['state']}"
     )
+
+    failures = db.list_apply_failures(limit=5)
+    if failures:
+        print("\n=== 最近投递失败（诊断） ===")
+        for f in failures:
+            print(
+                f"  · {f.get('company_name') or '-'} | [{f.get('stage')}/{f.get('code')}] "
+                f"{(f.get('message') or '')[:50]} | {f.get('created_at')}"
+            )
 
     print("\n=== 收件箱 ===")
     print(f"待人工接管 : {db.count_pending()} 条")
@@ -532,6 +550,11 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--run", action="store_true", help="抓取 → 过滤 → 打分 → 话术 全链路（演习）")
     parser.add_argument("--auto", action="store_true", help="启动 LangGraph 全自动状态机（挂机）")
     parser.add_argument("--continue", dest="continue_run", action="store_true", help="从 checkpoint 恢复挂起的任务")
+    parser.add_argument(
+        "--reject",
+        action="store_true",
+        help="配合 --continue：首次投递人工验收未通过（话术未送达），回滚该岗位状态",
+    )
     parser.add_argument("--inbox", action="store_true", help="处理未读 HR 消息（分类 / 自动回复 / 发简历 / 升级人工）")
     parser.add_argument("--loop", action="store_true", help="配合 --inbox：按间隔持续轮询未读消息")
     parser.add_argument("--web", action="store_true", help="启动本地面板（上传简历 / 一键启停 / 战报 / 待接管消息）")

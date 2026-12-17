@@ -24,7 +24,7 @@ from storage.db import Database
 from utils.config import ROOT_DIR, load_settings, resolve, setup_logging
 
 MAX_UPLOAD_BYTES = 20 * 1024 * 1024
-JOB_STATUSES = ("scanned", "skipped", "dry_run", "applied", "replied", "interview")
+JOB_STATUSES = ("scanned", "skipped", "dry_run", "applied", "apply_failed", "replied", "interview")
 
 app = FastAPI(title="JobPilot-Local", docs_url=None, redoc_url=None)
 
@@ -171,6 +171,9 @@ def api_state(db: Database = Depends(get_db)) -> dict[str, Any]:
         "job_total": db.count_jobs(),
         "pending": db.list_pending(limit=50),
         "pending_count": db.count_pending(),
+        "awaiting_review": stats.get("state") == "awaiting_review",
+        "first_apply_reviewed": db.get_flag("first_apply_reviewed") == "1",
+        "recent_failures": db.list_apply_failures(limit=10),
         "runner": runner.status(),
         "logs": tail_logs(int(web_cfg.get("log_lines", 200))),
         "defaults": {
@@ -349,6 +352,7 @@ pre{background:var(--code-bg);color:var(--code-text);border-radius:8px;padding:1
       <button id="btnStop" class="danger" disabled>停止</button>
       <span id="runnerInfo" class="muted"></span>
     </div>
+    <div id="reviewBox" class="msg" style="display:none;margin-top:12px;border-left-color:var(--danger)"></div>
     <p class="muted" style="margin:10px 0 0;font-size:12px">巡航与收件箱都以子进程运行；验证码命中会自动熔断，需在弹出的 Chrome 里手动处理。</p>
   </section>
 
@@ -372,6 +376,7 @@ pre{background:var(--code-bg);color:var(--code-text);border-radius:8px;padding:1
         <option value="scanned">scanned 已抓取</option>
         <option value="dry_run">dry_run 演习通过</option>
         <option value="applied">applied 已投递</option>
+        <option value="apply_failed">apply_failed 投递失败</option>
         <option value="replied">replied 已回复</option>
         <option value="interview">interview 约面</option>
         <option value="skipped">skipped 已淘汰</option>
@@ -500,6 +505,11 @@ async function refresh(){
     $('quotaText').textContent = `${s.quota.used} / ${s.quota.limit}`;
     $('quotaBar').style.width = pct + '%';
 
+    if(s.awaiting_review){
+      $('reviewBox').style.display = '';
+      $('reviewBox').innerHTML = '<b>⏸ 首次真实投递待人工验收</b><div class="muted" style="font-size:12px;margin-top:4px">请到浏览器会话核对话术气泡：确认已送达执行 <code>python main.py --continue</code>；若未送达执行 <code>python main.py --continue --reject</code> 回滚。状态机在验收前不会继续投递。</div>';
+    } else { $('reviewBox').style.display = 'none'; }
+
     const r = s.runner || {};
     $('runnerBadge').textContent = r.running ? `运行中 · ${r.mode} · ${r.elapsed}s` : '空闲';
     $('runnerInfo').textContent = r.running ? `PID ${r.pid} · ${r.cmd}` : '';
@@ -537,7 +547,7 @@ async function loadJobs(){
     const rows = r.jobs || [];
     $('jobs').innerHTML = rows.length ? `
       <table>
-        <thead><tr><th>公司</th><th>岗位</th><th>薪资</th><th>分数</th><th>状态</th><th>时间</th></tr></thead>
+        <thead><tr><th>公司</th><th>岗位</th><th>薪资</th><th>分数</th><th>状态</th><th>诊断</th><th>时间</th></tr></thead>
         <tbody>${rows.map(j => `
           <tr>
             <td>${esc(j.company_name)}</td>
@@ -545,6 +555,7 @@ async function loadJobs(){
             <td>${esc(j.salary_range)}</td>
             <td>${j.match_score ?? '-'}</td>
             <td><span class="pill">${esc(j.status)}</span></td>
+            <td class="muted" title="${esc(j.fail_detail || j.match_reason || '')}">${j.fail_stage ? esc(j.fail_stage + '/' + j.fail_code) : '-'}</td>
             <td class="muted">${esc(j.created_at)}</td>
           </tr>`).join('')}
         </tbody>

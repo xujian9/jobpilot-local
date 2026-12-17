@@ -74,6 +74,27 @@ CREATE TABLE IF NOT EXISTS hr_messages (
 CREATE INDEX IF NOT EXISTS idx_msg_conv    ON hr_messages(conversation_id, id);
 CREATE INDEX IF NOT EXISTS idx_msg_pending ON hr_messages(needs_human, handled);
 CREATE INDEX IF NOT EXISTS idx_msg_key     ON hr_messages(msg_key, created_at);
+
+-- 投递失败诊断：每次失败记一条，定位卡在哪一步（stage/code/detail）
+CREATE TABLE IF NOT EXISTS apply_failures (
+    id           INTEGER PRIMARY KEY AUTOINCREMENT,
+    job_id       TEXT,
+    company_name TEXT,
+    stage        TEXT,
+    code         TEXT,
+    message      TEXT,
+    detail       TEXT,
+    created_at   DATETIME
+);
+
+CREATE INDEX IF NOT EXISTS idx_fail_job ON apply_failures(job_id, id);
+
+-- 通用键值标记（例如 first_apply_reviewed：首次真实投递是否已通过人工验收）
+CREATE TABLE IF NOT EXISTS app_flags (
+    key        TEXT PRIMARY KEY,
+    value      TEXT,
+    updated_at DATETIME
+);
 """
 
 # 允许自增的计数字段，防止 SQL 注入式拼接
@@ -109,6 +130,15 @@ class Database:
         cols = {row[1] for row in self._conn.execute("PRAGMA table_info(applied_jobs)")}
         if "detail_url" not in cols:
             self._conn.execute("ALTER TABLE applied_jobs ADD COLUMN detail_url TEXT")
+        # 轻量迁移：投递失败诊断字段（面板岗位列表直接可看卡在哪一步）
+        for col, ddl in (
+            ("fail_stage", "TEXT"),
+            ("fail_code", "TEXT"),
+            ("fail_detail", "TEXT"),
+            ("fail_count", "INTEGER NOT NULL DEFAULT 0"),
+        ):
+            if col not in cols:
+                self._conn.execute(f"ALTER TABLE applied_jobs ADD COLUMN {col} {ddl}")
         self._conn.commit()
 
     def close(self) -> None:
@@ -231,6 +261,7 @@ class Database:
         allowed = {
             "detail_url", "company_name", "job_title", "salary_range", "hr_active_status",
             "jd_text", "match_score", "match_reason", "greeting_sent", "status",
+            "fail_stage", "fail_code", "fail_detail",
         }
         bad = set(fields) - allowed
         if bad:
@@ -288,6 +319,69 @@ class Database:
             (company_name,),
         ).fetchone()
         return self._row(row)
+
+    # ------------------------------------------------------------------
+    # 投递失败诊断 & 通用标记
+    # ------------------------------------------------------------------
+    def record_apply_failure(
+        self,
+        job_id: str | None,
+        stage: str,
+        code: str,
+        message: str,
+        detail: str = "",
+        company_name: str | None = None,
+    ) -> int:
+        """记录一次投递失败（卡在哪一步），并累加该岗位的失败次数。返回记录 id。"""
+        with self._tx() as cur:
+            cur.execute(
+                """
+                INSERT INTO apply_failures
+                    (job_id, company_name, stage, code, message, detail, created_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?)
+                """,
+                (job_id, company_name, stage, code, message, detail, now_str()),
+            )
+            failure_id = int(cur.lastrowid or 0)
+            if job_id:
+                cur.execute(
+                    """
+                    UPDATE applied_jobs
+                    SET fail_count = COALESCE(fail_count, 0) + 1,
+                        fail_stage = ?, fail_code = ?, fail_detail = ?
+                    WHERE job_id = ?
+                    """,
+                    (stage, code, detail, job_id),
+                )
+        return failure_id
+
+    def list_apply_failures(
+        self, job_id: str | None = None, limit: int = 50
+    ) -> list[dict[str, Any]]:
+        if job_id:
+            rows = self._conn.execute(
+                "SELECT * FROM apply_failures WHERE job_id = ? ORDER BY id DESC LIMIT ?",
+                (job_id, limit),
+            ).fetchall()
+        else:
+            rows = self._conn.execute(
+                "SELECT * FROM apply_failures ORDER BY id DESC LIMIT ?", (limit,)
+            ).fetchall()
+        return self._rows(rows)
+
+    def get_flag(self, key: str, default: str | None = None) -> str | None:
+        row = self._conn.execute("SELECT value FROM app_flags WHERE key = ?", (key,)).fetchone()
+        return row["value"] if row is not None else default
+
+    def set_flag(self, key: str, value: str) -> None:
+        with self._tx() as cur:
+            cur.execute(
+                """
+                INSERT INTO app_flags (key, value, updated_at) VALUES (?, ?, ?)
+                ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at
+                """,
+                (key, value, now_str()),
+            )
 
     # ------------------------------------------------------------------
     # hr_messages（Phase 4）

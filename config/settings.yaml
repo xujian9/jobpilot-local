@@ -177,6 +177,7 @@ workflow:
   checkpoint_db: "./data/checkpoints.db"  # LangGraph SqliteSaver 落盘位置
   thread_id: "jobpilot"                   # 默认线程 ID，--continue 恢复用
   scan_batch: 10                          # 每次巡航抓取条数（队列空了才补货）
+  require_first_apply_review: true        # 首次真实投递成功后暂停，人工验收话术气泡后再继续（--continue 确认 / --continue --reject 回滚）
 
 # ------------------------------------------------------------
 # 通知（Phase 3 启用）

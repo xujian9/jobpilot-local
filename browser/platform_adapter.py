@@ -25,11 +25,28 @@ from storage.db import Database
 
 
 class ApplyError(RuntimeError):
-    """投递动作失败（按钮/输入框找不到、页面结构变化等），可跳过该岗位继续。"""
+    """投递动作失败（按钮/输入框找不到、页面结构变化等），可跳过该岗位继续。
+
+    stage/code/detail 用于把「卡在哪一步」落库诊断：
+      stage 取值：validate / open_detail / find_chat_button / wait_conversation /
+                  find_input / type_input / click_send / verify_bubble
+    """
+
+    def __init__(self, message: str, *, stage: str = "", code: str = "", detail: str = ""):
+        super().__init__(message)
+        self.stage = stage
+        self.code = code
+        self.detail = detail
 
 
 class ChatError(RuntimeError):
     """聊天动作失败（会话/输入框/上传控件找不到），由 Concierge 降级为人工接管。"""
+
+    def __init__(self, message: str, *, stage: str = "", code: str = "", detail: str = ""):
+        super().__init__(message)
+        self.stage = stage
+        self.code = code
+        self.detail = detail
 
 
 JOB_ID_PATTERNS = (
@@ -357,7 +374,7 @@ class PlatformAdapter:
         页面结构变化导致按钮/输入框找不到时抛 ApplyError，由状态机跳过该岗位。
         """
         if not greeting:
-            raise ApplyError("打招呼语为空，拒绝发送")
+            raise ApplyError("打招呼语为空，拒绝发送", stage="validate", code="empty_greeting")
 
         tab = self._ensure_detail_tab()
         self._goto(tab, job["detail_url"])
@@ -365,7 +382,12 @@ class PlatformAdapter:
 
         btn = self.driver.find(tab, self.sel["detail"]["chat_button"], timeout=5)
         if not btn:
-            raise ApplyError("未找到「立即沟通」按钮（可能已沟通过或选择器失效）")
+            raise ApplyError(
+                "未找到「立即沟通」按钮（可能已沟通过或选择器失效）",
+                stage="find_chat_button",
+                code="button_missing",
+                detail=str(job.get("detail_url") or ""),
+            )
 
         tabs_before = self.driver.browser.tabs_count
         self.driver.click(btn)
@@ -374,10 +396,14 @@ class PlatformAdapter:
         chat_tab = self.driver.browser.latest_tab if self.driver.browser.tabs_count > tabs_before else tab
         self.driver.check_captcha(chat_tab)
 
-        chat_sel = self.sel.get("chat", {})
         # 实测：点「立即沟通」后平台会自动发出一条默认招呼语，但新开聊天页初始可能还没选中会话，
         # 此时模板里的 .chat-input 虽然存在却发不出消息 —— 必须等会话头部渲染出来再输入
-        self._wait_conversation_ready(chat_tab, timeout=15)
+        if not self._wait_conversation_ready(chat_tab, timeout=15):
+            raise ApplyError(
+                "聊天会话未就绪（新开聊天页未加载完 / 会话未选中 / 选择器失效），已中止发送",
+                stage="wait_conversation",
+                code="conversation_not_ready",
+            )
 
         self._send_text_in_chat(chat_tab, greeting, ApplyError)
         self.driver.pause(1.0, 2.0)
@@ -434,11 +460,18 @@ class PlatformAdapter:
         return False
 
     def _send_text_in_chat(self, tab, text: str, error_cls) -> None:
-        """在当前会话输入并发送文本，发送后校验气泡出现，失败抛 error_cls。"""
+        """在当前会话输入并发送文本，发送后校验气泡出现，失败抛 error_cls。
+
+        每个失败点都带 stage/code，方便落库后看清「卡在哪一步」。
+        """
         chat_sel = self._chat_scope()
         box = self.driver.find(tab, chat_sel.get("input_box", []), timeout=10)
         if not box:
-            raise error_cls("未找到聊天输入框（会话未打开或选择器失效）")
+            raise error_cls(
+                "未找到聊天输入框（会话未打开或选择器失效）",
+                stage="find_input",
+                code="input_missing",
+            )
 
         self.driver.type_text(box, text)
         try:
@@ -459,6 +492,17 @@ class PlatformAdapter:
                 time.sleep(0.5)
             except Exception as exc:  # noqa: BLE001
                 logger.debug(f"JS 兜底输入失败: {exc}")
+            try:
+                typed = box.text or ""
+            except Exception:  # noqa: BLE001
+                typed = ""
+            if self._norm_text(text) not in self._norm_text(typed):
+                raise error_cls(
+                    "输入框内容与待发送文本不一致（逐字输入与 JS 兜底均未生效）",
+                    stage="type_input",
+                    code="type_mismatch",
+                    detail=f"期望 {len(text)} 字，输入框实际 {len(typed)} 字",
+                )
 
         send = self.driver.find(tab, chat_sel.get("send_button", []), timeout=3)
         if send:
@@ -474,7 +518,16 @@ class PlatformAdapter:
             pass
         if self._wait_outbound(tab, text, timeout=4):
             return
-        raise error_cls("消息发送后未出现在会话气泡中（发送未生效）")
+        try:
+            residual = (box.text or "").strip()
+        except Exception:  # noqa: BLE001
+            residual = ""
+        raise error_cls(
+            "消息发送后未出现在会话气泡中（发送未生效）",
+            stage="verify_bubble",
+            code="bubble_not_found",
+            detail=f"输入框残留文本 {len(residual)} 字（空=已发出但未渲染，非空=未触发发送）",
+        )
 
     # ------------------------------------------------------------------
     # 收件箱（Phase 4：未读轮询 / 读会话 / 发消息 / 发简历）

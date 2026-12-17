@@ -69,6 +69,8 @@ class PilotWorkflow:
         self.dry_run = bool(settings.get("dry_run", True))
         wf_cfg = settings.get("workflow", {})
         self.scan_batch = int(wf_cfg.get("scan_batch", 10))
+        # 首次真实投递成功后强制暂停，人工验收气泡后再继续（防「以为发了其实没发」）
+        self.require_first_apply_review = bool(wf_cfg.get("require_first_apply_review", True))
         self.checkpoint_path = resolve(wf_cfg.get("checkpoint_db", "./data/checkpoints.db"))
         self._conn: sqlite3.Connection | None = None
 
@@ -164,13 +166,75 @@ class PilotWorkflow:
             interrupt({"reason": "captcha", "stage": "apply", "detail": str(exc), "job_id": job_id})
             return {}
         except ApplyError as exc:
-            logger.warning(f"投递失败，跳过 {job_id}：{exc}")
-            self.db.update_job(job_id, status="skipped", match_reason=f"投递失败：{exc}")
+            stage = getattr(exc, "stage", "") or "unknown"
+            code = getattr(exc, "code", "") or "apply_error"
+            detail = getattr(exc, "detail", "") or ""
+            logger.warning(f"投递失败，跳过 {job_id}：[{stage}/{code}] {exc}")
+            self.db.record_apply_failure(
+                job_id, stage, code, str(exc), detail, company_name=job.get("company_name")
+            )
+            self.db.update_job(
+                job_id, status="apply_failed", match_reason=f"投递失败[{stage}/{code}]：{exc}"
+            )
+            return {"current_decision": "apply_failed"}
+        except Exception as exc:  # noqa: BLE001 - 未知异常同样落库诊断，不中断整批
+            logger.exception(f"投递异常，跳过 {job_id}: {exc}")
+            self.db.record_apply_failure(
+                job_id,
+                "unexpected",
+                type(exc).__name__,
+                str(exc),
+                company_name=job.get("company_name"),
+            )
+            self.db.update_job(
+                job_id, status="apply_failed", match_reason=f"投递异常[{type(exc).__name__}]：{exc}"
+            )
             return {"current_decision": "apply_failed"}
 
-        self.db.update_job(job_id, status="applied", greeting_sent=greeting)
+        self.db.update_job(
+            job_id, status="applied", greeting_sent=greeting, fail_stage="", fail_code="", fail_detail=""
+        )
         self.db.bump("applied_count")
-        return {"applied": state.get("applied", 0) + 1}
+        return {"applied": state.get("applied", 0) + 1, "current_decision": "applied"}
+
+    def _review(self, state: PilotState) -> dict[str, Any]:
+        """首次真实投递成功后的人工验收闸门。
+
+        只在本节点内 interrupt：恢复时重放的是本节点（幂等），不会重新执行 apply 造成重复打招呼。
+        """
+        if self.dry_run or not self.require_first_apply_review:
+            return {}
+        if self.db.get_flag("first_apply_reviewed") == "1":
+            return {}
+
+        job = state.get("current") or {}
+        job_id = job.get("job_id")
+        decision = interrupt(
+            {
+                "reason": "first_apply_review",
+                "job_id": job_id,
+                "company_name": job.get("company_name"),
+                "job_title": job.get("job_title"),
+                "greeting": job.get("greeting", ""),
+                "detail_url": job.get("detail_url"),
+                "hint": (
+                    "首次真实投递已发出，请到浏览器会话核对话术气泡："
+                    "确认已送达执行 --continue；若未送达执行 --continue --reject 回滚。"
+                ),
+            }
+        )
+        action = decision.get("action") if isinstance(decision, dict) else "continue"
+        if action == "reject":
+            msg = "首次投递人工验收未通过：话术未确认送达"
+            self.db.record_apply_failure(job_id, "manual_review", "rejected", msg)
+            self.db.update_job(job_id, status="apply_failed", match_reason=msg)
+            self.db.bump("applied_count", -1)
+            logger.warning(f"首次投递验收未通过，已回滚 {job_id} 的状态并扣减今日投递计数")
+            return {"applied": max(0, int(state.get("applied", 0)) - 1), "note": msg}
+
+        self.db.set_flag("first_apply_reviewed", "1")
+        logger.success("首次投递人工验收通过，后续投递不再暂停")
+        return {}
 
     def _nap(self, state: PilotState) -> dict[str, Any]:
         since = state.get("since_nap", 0) + 1
@@ -197,6 +261,12 @@ class PilotWorkflow:
             return "apply"
         return "nap"
 
+    def _route_after_apply(self, state: PilotState) -> str:
+        # 投递成功 → 进入验收闸门（节点内部判断是否已验收/是否 dry_run）
+        if state.get("current_decision") == "applied":
+            return "review"
+        return "nap"
+
     # ------------------------------------------------------------------
     # 图
     # ------------------------------------------------------------------
@@ -207,6 +277,7 @@ class PilotWorkflow:
         graph.add_node("scan", self._scan)
         graph.add_node("match", self._match)
         graph.add_node("apply", self._apply)
+        graph.add_node("review", self._review)
         graph.add_node("nap", self._nap)
 
         graph.add_edge(START, "guard")
@@ -218,7 +289,10 @@ class PilotWorkflow:
         graph.add_edge("sleep", "guard")
         graph.add_edge("scan", "guard")
         graph.add_conditional_edges("match", self._route_after_match, {"apply": "apply", "nap": "nap"})
-        graph.add_edge("apply", "nap")
+        graph.add_conditional_edges(
+            "apply", self._route_after_apply, {"review": "review", "nap": "nap"}
+        )
+        graph.add_edge("review", "nap")
         graph.add_edge("nap", "guard")
         return graph
 
@@ -233,8 +307,17 @@ class PilotWorkflow:
             self._conn = None
 
     # ------------------------------------------------------------------
-    def run(self, thread_id: str, initial: dict[str, Any] | None = None, resume: bool = False) -> dict[str, Any]:
-        """执行或恢复状态机。返回最终状态与是否处于挂起。"""
+    def run(
+        self,
+        thread_id: str,
+        initial: dict[str, Any] | None = None,
+        resume: bool = False,
+        resume_payload: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        """执行或恢复状态机。返回最终状态与是否处于挂起。
+
+        resume_payload: 恢复挂起节点时传给 interrupt() 的值，如 {"action": "continue"} / {"action": "reject"}。
+        """
         graph = self.compile()
         config = {"configurable": {"thread_id": thread_id}}
 
@@ -244,19 +327,29 @@ class PilotWorkflow:
                 logger.warning(f"线程 {thread_id} 没有可恢复的挂起任务")
                 return {"interrupted": False, "state": dict(snapshot.values or {}) if snapshot else {}}
             logger.info(f"从 checkpoint 恢复（挂起于 {list(snapshot.next)}）")
-            graph.invoke(Command(resume={"action": "continue"}), config)
+            graph.invoke(Command(resume=resume_payload or {"action": "continue"}), config)
         else:
             graph.invoke(initial or {}, config)
 
         snapshot = graph.get_state(config)
         values = dict(snapshot.values or {})
         interrupted = bool(snapshot.next)
+        next_nodes = list(snapshot.next or [])
         if interrupted:
-            self.db.set_state("captcha_paused")
-            logger.warning(
-                f"任务已挂起（{list(snapshot.next)}）。请在浏览器中完成验证后执行："
-                f"python main.py --continue --thread {thread_id}"
-            )
+            if "review" in next_nodes:
+                cur = values.get("current") or {}
+                self.db.set_state("awaiting_review")
+                logger.warning(
+                    f"首次投递待验收：{cur.get('company_name') or '-'} / {cur.get('job_title') or '-'}。"
+                    f"请到浏览器会话核对话术气泡，确认后执行：python main.py --continue --thread {thread_id}；"
+                    f"若未送达执行：python main.py --continue --reject --thread {thread_id}"
+                )
+            else:
+                self.db.set_state("captcha_paused")
+                logger.warning(
+                    f"任务已挂起（{next_nodes}）。请在浏览器中完成验证后执行："
+                    f"python main.py --continue --thread {thread_id}"
+                )
         else:
             self.db.set_state("idle")
-        return {"interrupted": interrupted, "next": list(snapshot.next or []), "state": values}
+        return {"interrupted": interrupted, "next": next_nodes, "state": values}

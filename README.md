@@ -111,6 +111,9 @@ python main.py --status
 
 `config/settings.yaml` 中 `dry_run: false` 后才会真正点击「立即沟通」并发送话术。**建议先用演习模式确认打分与话术质量，再小批量开启。**
 
+- **首次投递人工验收**：第一条真实投递成功后状态机会停在 `awaiting_review`，请到浏览器会话核对发送话术的气泡——确认已送达执行 `python main.py --continue`，若未送达执行 `python main.py --continue --reject` 回滚该岗位状态并扣减计数。验收通过后（`first_apply_reviewed` 标记）后续投递不再暂停。可通过 `workflow.require_first_apply_review: false` 关闭。
+- **投递失败诊断**：每次失败会记录卡在哪一步（`stage/code/detail`，如 `find_chat_button/button_missing`、`verify_bubble/bubble_not_found`），可在 `python main.py --status` 的「最近投递失败」与面板岗位库的「诊断」列查看。
+
 ## 配置要点（`config/settings.yaml`）
 
 | 配置段 | 说明 |
@@ -123,6 +126,7 @@ python main.py --status
 | `match.greeting_length` | 打招呼语字数区间（默认 60~90） |
 | `match.banned_words` | 话术禁用词（AI 模板腔） |
 | `guardian.*` | 工作时段、每日配额、强制休眠 |
+| `workflow.require_first_apply_review` | 首次真实投递后是否暂停等待人工验收（默认 `true`） |
 | `concierge.*` | 自动回复字数、升级人工关键词、越权承诺词 |
 | `web.*` | 面板监听地址与端口（默认仅本机） |
 
