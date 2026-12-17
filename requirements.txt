@@ -1,0 +1,29 @@
+# JobPilot-Local 依赖清单
+# Python 3.11+
+
+# 浏览器自动化（接管真实 Chrome，CDP 协议）
+DrissionPage>=4.1.0.0
+
+# Agent 编排（Phase 3 启用）
+langgraph>=0.2.0
+langgraph-checkpoint-sqlite>=2.0.0
+langchain-core>=0.3.0
+
+# LLM 客户端（OpenAI 兼容格式：DeepSeek / Qwen / Gemini / Moonshot ...）
+openai>=1.40.0
+
+# 简历解析
+PyMuPDF>=1.24.0
+
+# 数据校验与配置
+pydantic>=2.7.0
+pyyaml>=6.0.1
+
+# 日志与推送
+loguru>=0.7.2
+httpx>=0.27.0
+
+# 本地面板（Phase 4 启用）
+fastapi>=0.111.0
+uvicorn>=0.30.0
+python-multipart>=0.0.9

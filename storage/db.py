@@ -1,0 +1,412 @@
+"""SQLite 存储层：建表 + 轻量 DAO。
+
+主表三张：user_profile / applied_jobs / daily_stats。
+Phase 4 追加 hr_messages（HR 会话消息，供 Concierge 去重与 Web 面板展示待人工接管）。
+不做 ORM 抽象，直接用 sqlite3 + dict，够用且好读。
+"""
+
+from __future__ import annotations
+
+import json
+import sqlite3
+from contextlib import contextmanager
+from datetime import datetime, timedelta
+from pathlib import Path
+from typing import Any, Iterable, Iterator
+
+SCHEMA = """
+CREATE TABLE IF NOT EXISTS user_profile (
+    id              INTEGER PRIMARY KEY CHECK (id = 1),
+    target_role     TEXT NOT NULL,
+    raw_resume      TEXT,
+    profile_json    TEXT,
+    search_keywords TEXT,
+    updated_at      DATETIME
+);
+
+CREATE TABLE IF NOT EXISTS applied_jobs (
+    job_id           TEXT PRIMARY KEY,
+    detail_url       TEXT,
+    company_name     TEXT,
+    job_title        TEXT,
+    salary_range     TEXT,
+    hr_active_status TEXT,
+    jd_text          TEXT,
+    match_score      INTEGER,
+    match_reason     TEXT,
+    greeting_sent    TEXT,
+    status           TEXT NOT NULL DEFAULT 'scanned',
+    created_at       DATETIME
+);
+
+CREATE INDEX IF NOT EXISTS idx_jobs_status  ON applied_jobs(status);
+CREATE INDEX IF NOT EXISTS idx_jobs_company ON applied_jobs(company_name);
+CREATE INDEX IF NOT EXISTS idx_jobs_created ON applied_jobs(created_at);
+
+CREATE TABLE IF NOT EXISTS daily_stats (
+    date          TEXT PRIMARY KEY,
+    scanned_count INTEGER NOT NULL DEFAULT 0,
+    applied_count INTEGER NOT NULL DEFAULT 0,
+    replied_count INTEGER NOT NULL DEFAULT 0,
+    state         TEXT NOT NULL DEFAULT 'idle'
+);
+
+-- Phase 4：HR 会话消息（Concierge 落库 + Web 面板展示待人工接管）
+CREATE TABLE IF NOT EXISTS hr_messages (
+    id              INTEGER PRIMARY KEY AUTOINCREMENT,
+    msg_key         TEXT NOT NULL,           -- 去重指纹（会话+方向+内容）
+    conversation_id TEXT NOT NULL,
+    job_id          TEXT,
+    company_name    TEXT,
+    hr_name         TEXT,
+    job_title       TEXT,
+    direction       TEXT NOT NULL,           -- inbound(HR) / outbound(我方)
+    content         TEXT NOT NULL,
+    intent          TEXT,                    -- ask_resume / routine_qa / escalate
+    escalate_type   TEXT,                    -- interview / salary / tech_deep / other
+    reply           TEXT,                    -- 生成的回复（或 dry_run 下拟回复）
+    action          TEXT,                    -- resume_sent / auto_replied / escalated / dry_run / skipped
+    needs_human     INTEGER NOT NULL DEFAULT 0,
+    handled         INTEGER NOT NULL DEFAULT 0,
+    created_at      DATETIME
+);
+
+CREATE INDEX IF NOT EXISTS idx_msg_conv    ON hr_messages(conversation_id, id);
+CREATE INDEX IF NOT EXISTS idx_msg_pending ON hr_messages(needs_human, handled);
+CREATE INDEX IF NOT EXISTS idx_msg_key     ON hr_messages(msg_key, created_at);
+"""
+
+# 允许自增的计数字段，防止 SQL 注入式拼接
+_COUNT_FIELDS = {"scanned_count", "applied_count", "replied_count"}
+
+
+def today_str() -> str:
+    return datetime.now().strftime("%Y-%m-%d")
+
+
+def now_str() -> str:
+    return datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+
+
+class Database:
+    """sqlite3 的薄封装，所有方法返回普通 dict / list。"""
+
+    def __init__(self, db_path: str | Path):
+        self.db_path = Path(db_path)
+        self.db_path.parent.mkdir(parents=True, exist_ok=True)
+        self._conn = sqlite3.connect(str(self.db_path), check_same_thread=False)
+        self._conn.row_factory = sqlite3.Row
+        self._conn.execute("PRAGMA journal_mode=WAL;")
+        self._conn.execute("PRAGMA foreign_keys=ON;")
+        self.init_schema()
+
+    # ------------------------------------------------------------------
+    # 基础
+    # ------------------------------------------------------------------
+    def init_schema(self) -> None:
+        self._conn.executescript(SCHEMA)
+        # 轻量迁移：老库补 detail_url 列（真实投递需要详情页链接，不能只靠 job_id 拼）
+        cols = {row[1] for row in self._conn.execute("PRAGMA table_info(applied_jobs)")}
+        if "detail_url" not in cols:
+            self._conn.execute("ALTER TABLE applied_jobs ADD COLUMN detail_url TEXT")
+        self._conn.commit()
+
+    def close(self) -> None:
+        self._conn.close()
+
+    @contextmanager
+    def _tx(self) -> Iterator[sqlite3.Cursor]:
+        cur = self._conn.cursor()
+        try:
+            yield cur
+            self._conn.commit()
+        except Exception:
+            self._conn.rollback()
+            raise
+        finally:
+            cur.close()
+
+    @staticmethod
+    def _row(row: sqlite3.Row | None) -> dict[str, Any] | None:
+        return dict(row) if row is not None else None
+
+    @staticmethod
+    def _rows(rows: Iterable[sqlite3.Row]) -> list[dict[str, Any]]:
+        return [dict(r) for r in rows]
+
+    # ------------------------------------------------------------------
+    # user_profile
+    # ------------------------------------------------------------------
+    def save_profile(
+        self,
+        target_role: str,
+        raw_resume: str,
+        profile: dict[str, Any],
+        search_keywords: list[str],
+    ) -> None:
+        with self._tx() as cur:
+            cur.execute(
+                """
+                INSERT INTO user_profile
+                    (id, target_role, raw_resume, profile_json, search_keywords, updated_at)
+                VALUES (1, ?, ?, ?, ?, ?)
+                ON CONFLICT(id) DO UPDATE SET
+                    target_role     = excluded.target_role,
+                    raw_resume      = excluded.raw_resume,
+                    profile_json    = excluded.profile_json,
+                    search_keywords = excluded.search_keywords,
+                    updated_at      = excluded.updated_at
+                """,
+                (
+                    target_role,
+                    raw_resume,
+                    json.dumps(profile, ensure_ascii=False),
+                    json.dumps(search_keywords, ensure_ascii=False),
+                    now_str(),
+                ),
+            )
+
+    def get_profile(self) -> dict[str, Any] | None:
+        row = self._conn.execute("SELECT * FROM user_profile WHERE id = 1").fetchone()
+        if row is None:
+            return None
+        data = dict(row)
+        data["profile"] = json.loads(data.get("profile_json") or "{}")
+        data["keywords"] = json.loads(data.get("search_keywords") or "[]")
+        return data
+
+    # ------------------------------------------------------------------
+    # applied_jobs
+    # ------------------------------------------------------------------
+    def job_exists(self, job_id: str) -> bool:
+        row = self._conn.execute(
+            "SELECT 1 FROM applied_jobs WHERE job_id = ?", (job_id,)
+        ).fetchone()
+        return row is not None
+
+    def save_job(self, job: dict[str, Any]) -> bool:
+        """插入或更新一条岗位记录。返回是否为新记录。"""
+        job_id = str(job["job_id"])
+        is_new = not self.job_exists(job_id)
+        payload = {
+            "job_id": job_id,
+            "detail_url": job.get("detail_url"),
+            "company_name": job.get("company_name"),
+            "job_title": job.get("job_title"),
+            "salary_range": job.get("salary_range"),
+            "hr_active_status": job.get("hr_active_status"),
+            "jd_text": job.get("jd_text"),
+            "match_score": job.get("match_score"),
+            "match_reason": job.get("match_reason"),
+            "greeting_sent": job.get("greeting_sent"),
+            "status": job.get("status", "scanned"),
+        }
+        with self._tx() as cur:
+            cur.execute(
+                """
+                INSERT INTO applied_jobs
+                    (job_id, detail_url, company_name, job_title, salary_range, hr_active_status,
+                     jd_text, match_score, match_reason, greeting_sent, status, created_at)
+                VALUES (:job_id, :detail_url, :company_name, :job_title, :salary_range, :hr_active_status,
+                        :jd_text, :match_score, :match_reason, :greeting_sent, :status, :created_at)
+                ON CONFLICT(job_id) DO UPDATE SET
+                    detail_url       = COALESCE(excluded.detail_url, applied_jobs.detail_url),
+                    company_name     = COALESCE(excluded.company_name, applied_jobs.company_name),
+                    job_title        = COALESCE(excluded.job_title, applied_jobs.job_title),
+                    salary_range     = COALESCE(excluded.salary_range, applied_jobs.salary_range),
+                    hr_active_status = COALESCE(excluded.hr_active_status, applied_jobs.hr_active_status),
+                    jd_text          = COALESCE(excluded.jd_text, applied_jobs.jd_text),
+                    match_score      = COALESCE(excluded.match_score, applied_jobs.match_score),
+                    match_reason     = COALESCE(excluded.match_reason, applied_jobs.match_reason),
+                    greeting_sent    = COALESCE(excluded.greeting_sent, applied_jobs.greeting_sent),
+                    status           = excluded.status
+                """,
+                {**payload, "created_at": now_str()},
+            )
+        return is_new
+
+    def update_job(self, job_id: str, **fields: Any) -> None:
+        if not fields:
+            return
+        allowed = {
+            "detail_url", "company_name", "job_title", "salary_range", "hr_active_status",
+            "jd_text", "match_score", "match_reason", "greeting_sent", "status",
+        }
+        bad = set(fields) - allowed
+        if bad:
+            raise ValueError(f"不允许的字段: {bad}")
+        assignments = ", ".join(f"{k} = ?" for k in fields)
+        with self._tx() as cur:
+            cur.execute(
+                f"UPDATE applied_jobs SET {assignments} WHERE job_id = ?",
+                [*fields.values(), job_id],
+            )
+
+    def list_jobs(self, status: str | None = None, limit: int = 50) -> list[dict[str, Any]]:
+        if status:
+            rows = self._conn.execute(
+                "SELECT * FROM applied_jobs WHERE status = ? ORDER BY created_at DESC LIMIT ?",
+                (status, limit),
+            ).fetchall()
+        else:
+            rows = self._conn.execute(
+                "SELECT * FROM applied_jobs ORDER BY created_at DESC LIMIT ?", (limit,)
+            ).fetchall()
+        return self._rows(rows)
+
+    def count_jobs(self, status: str | None = None) -> int:
+        if status:
+            row = self._conn.execute(
+                "SELECT COUNT(*) AS n FROM applied_jobs WHERE status = ?", (status,)
+            ).fetchone()
+        else:
+            row = self._conn.execute("SELECT COUNT(*) AS n FROM applied_jobs").fetchone()
+        return int(row["n"])
+
+    def company_contacted_within(self, company_name: str, days: int = 30) -> bool:
+        """同公司 N 天内是否已投过（防重复打扰）。"""
+        if not company_name:
+            return False
+        since = (datetime.now() - timedelta(days=days)).strftime("%Y-%m-%d %H:%M:%S")
+        row = self._conn.execute(
+            """
+            SELECT 1 FROM applied_jobs
+            WHERE company_name = ? AND created_at >= ?
+              AND status IN ('applied', 'replied', 'interview', 'dry_run')
+            LIMIT 1
+            """,
+            (company_name, since),
+        ).fetchone()
+        return row is not None
+
+    def latest_job_by_company(self, company_name: str) -> dict[str, Any] | None:
+        """聊天会话里没带 job_id 时，用公司名反查最近一条岗位记录。"""
+        if not company_name:
+            return None
+        row = self._conn.execute(
+            "SELECT * FROM applied_jobs WHERE company_name = ? ORDER BY created_at DESC LIMIT 1",
+            (company_name,),
+        ).fetchone()
+        return self._row(row)
+
+    # ------------------------------------------------------------------
+    # hr_messages（Phase 4）
+    # ------------------------------------------------------------------
+    def message_seen(self, msg_key: str, within_minutes: int = 30) -> bool:
+        """同一指纹在窗口期内是否已处理过（避免轮询重复回复）。"""
+        if not msg_key:
+            return False
+        since = (datetime.now() - timedelta(minutes=within_minutes)).strftime("%Y-%m-%d %H:%M:%S")
+        row = self._conn.execute(
+            "SELECT 1 FROM hr_messages WHERE msg_key = ? AND created_at >= ? LIMIT 1",
+            (msg_key, since),
+        ).fetchone()
+        return row is not None
+
+    def save_message(self, msg: dict[str, Any]) -> int:
+        """写入一条 HR 消息记录，返回自增 id。"""
+        payload = {
+            "msg_key": msg.get("msg_key") or "",
+            "conversation_id": msg.get("conversation_id") or "",
+            "job_id": msg.get("job_id"),
+            "company_name": msg.get("company_name"),
+            "hr_name": msg.get("hr_name"),
+            "job_title": msg.get("job_title"),
+            "direction": msg.get("direction") or "inbound",
+            "content": msg.get("content") or "",
+            "intent": msg.get("intent"),
+            "escalate_type": msg.get("escalate_type"),
+            "reply": msg.get("reply"),
+            "action": msg.get("action"),
+            "needs_human": 1 if msg.get("needs_human") else 0,
+            "handled": 1 if msg.get("handled") else 0,
+            "created_at": now_str(),
+        }
+        with self._tx() as cur:
+            cur.execute(
+                """
+                INSERT INTO hr_messages
+                    (msg_key, conversation_id, job_id, company_name, hr_name, job_title,
+                     direction, content, intent, escalate_type, reply, action,
+                     needs_human, handled, created_at)
+                VALUES (:msg_key, :conversation_id, :job_id, :company_name, :hr_name, :job_title,
+                        :direction, :content, :intent, :escalate_type, :reply, :action,
+                        :needs_human, :handled, :created_at)
+                """,
+                payload,
+            )
+            return int(cur.lastrowid or 0)
+
+    def list_messages(
+        self, conversation_id: str | None = None, limit: int = 100
+    ) -> list[dict[str, Any]]:
+        if conversation_id:
+            rows = self._conn.execute(
+                "SELECT * FROM hr_messages WHERE conversation_id = ? ORDER BY id ASC LIMIT ?",
+                (conversation_id, limit),
+            ).fetchall()
+        else:
+            rows = self._conn.execute(
+                "SELECT * FROM hr_messages ORDER BY id DESC LIMIT ?", (limit,)
+            ).fetchall()
+        return self._rows(rows)
+
+    def list_pending(self, limit: int = 50) -> list[dict[str, Any]]:
+        """待人工接管的消息（未处理），新的在前。"""
+        rows = self._conn.execute(
+            """
+            SELECT * FROM hr_messages
+            WHERE needs_human = 1 AND handled = 0
+            ORDER BY id DESC LIMIT ?
+            """,
+            (limit,),
+        ).fetchall()
+        return self._rows(rows)
+
+    def count_pending(self) -> int:
+        row = self._conn.execute(
+            "SELECT COUNT(*) AS n FROM hr_messages WHERE needs_human = 1 AND handled = 0"
+        ).fetchone()
+        return int(row["n"])
+
+    def mark_handled(self, message_id: int, handled: bool = True) -> None:
+        with self._tx() as cur:
+            cur.execute(
+                "UPDATE hr_messages SET handled = ? WHERE id = ?",
+                (1 if handled else 0, int(message_id)),
+            )
+
+    # ------------------------------------------------------------------
+    # daily_stats
+    # ------------------------------------------------------------------
+    def ensure_today(self) -> dict[str, Any]:
+        date = today_str()
+        with self._tx() as cur:
+            cur.execute(
+                "INSERT INTO daily_stats (date) VALUES (?) ON CONFLICT(date) DO NOTHING",
+                (date,),
+            )
+        row = self._conn.execute(
+            "SELECT * FROM daily_stats WHERE date = ?", (date,)
+        ).fetchone()
+        return dict(row)
+
+    def bump(self, field: str, amount: int = 1) -> dict[str, Any]:
+        """自增今日某个计数字段。"""
+        if field not in _COUNT_FIELDS:
+            raise ValueError(f"不支持的计数字段: {field}")
+        self.ensure_today()
+        date = today_str()
+        with self._tx() as cur:
+            cur.execute(
+                f"UPDATE daily_stats SET {field} = {field} + ? WHERE date = ?",
+                (amount, date),
+            )
+        return self.ensure_today()
+
+    def set_state(self, state: str) -> None:
+        self.ensure_today()
+        with self._tx() as cur:
+            cur.execute(
+                "UPDATE daily_stats SET state = ? WHERE date = ?", (state, today_str())
+            )

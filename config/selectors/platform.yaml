@@ -1,0 +1,275 @@
+# ============================================================
+# 招聘平台 DOM 选择器集中维护（解耦，页面改版时只改本文件）
+# 每个字段都是「候选选择器列表」，代码按顺序尝试，取第一个命中的元素。
+# 语法遵循 DrissionPage：'css:xxx' / 'xpath://xxx' / '@id=xxx'
+# ============================================================
+
+urls:
+  home: "https://www.zhipin.com/"
+  search: "https://www.zhipin.com/web/geek/jobs?query={query}&city={city}"
+  chat: "https://www.zhipin.com/web/geek/chat"
+
+# ------------------------------------------------------------
+# 登录态判定
+#   logged_in : 任意一个命中即视为已登录
+#   logged_out: 任意一个命中即视为未登录（需扫码）
+# ------------------------------------------------------------
+login:
+  logged_in:
+    - "css:.nav-user"
+    - "css:.nav-figure"
+  logged_out:
+    - "css:.header-login-btn"      # 2026-12 实测：未登录时右上角固定出现「登录/注册」按钮
+    - "css:.login-card"
+    - "css:.login-form"
+    - "css:.btn-login"
+    - "css:[class*='login-panel']"
+  # 扫码登录页特征（等待用户手动扫码）
+  qrcode:
+    - "css:.qrcode-img"
+    - "css:.login-qrcode"
+    - "css:img[class*='qrcode']"
+  # 未登录时点击它可弹出扫码登录框
+  login_entry:
+    - "css:.header-login-btn"
+    - "css:.btn-outline[ka='header-login']"
+    - "css:a[href*='/web/user/']"
+  # 登录成功后页面跳回首页，等待该元素出现即认为扫码完成
+  success_wait:
+    - "css:.nav-user"
+    - "css:.nav-figure"
+
+# ------------------------------------------------------------
+# 搜索
+# ------------------------------------------------------------
+search:
+  input:
+    - "css:input.ipt-search"
+    - "css:#search-input"
+    - "css:.search-form input[type='text']"
+  button:
+    - "css:.btn-search"
+    - "css:.search-form button"
+  # 搜索结果容器：出现即认为列表已渲染
+  result_ready:
+    - "css:.job-list-container"
+    - "css:.rec-job-list"
+    - "css:.job-card-wrap"
+    - "css:.job-list-box"
+    - "css:.job-list-wrapper"
+    - "css:[class*='job-list']"
+
+# ------------------------------------------------------------
+# 岗位列表（搜索结果页）
+#   card   : 单条岗位卡片
+#   卡片内字段用相对定位（css:xxx 会在卡片元素内部查找）
+#   2026-12 实测新版列表结构：
+#     div.card-area > div.job-card-wrap > li.job-card-box
+#       a.job-name（详情链接）/ span.job-salary / ul.tag-list li
+#       a.boss-info > span.boss-name（公司名）/ span.company-location
+# ------------------------------------------------------------
+list:
+  card:
+    - "css:.job-card-wrap"
+    - "css:li.job-card-box"
+    - "css:.job-list-box .job-card-wrapper"
+    - "css:.job-list-box li"
+    - "css:li.job-card-wrapper"
+  card_link:                    # 详情页链接（取 href）
+    - "css:a.job-name"
+    - "css:a.job-card-left"
+    - "css:a[href*='job_detail']"
+  job_title:
+    - "css:.job-name"
+    - "css:.job-title .job-name"
+  salary:
+    - "css:.job-salary"
+    - "css:.salary"
+  company_name:
+    - "css:.boss-name"           # 新版列表里 .boss-name 就是公司名
+    - "css:.company-name"
+    - "css:.company-info .company-name"
+  company_tags:                 # 行业 / 规模 / 融资
+    - "css:.company-tag-list li"
+  job_tags:                     # 经验 / 学历 / 技能标签
+    - "css:.tag-list li"
+  hr_name:
+    - "css:.boss-name"
+    - "css:.info-public .name"
+  hr_title:
+    - "css:.boss-title"
+    - "css:.info-public .title"
+  hr_active:                    # 如「刚刚活跃」「半年前活跃」
+    - "css:.boss-active-time"
+    - "css:[class*='active-time']"
+  job_location:
+    - "css:.company-location"
+    - "css:.job-area"
+    - "css:.job-area-wrapper"
+  # 列表页「无结果」提示
+  empty:
+    - "css:.job-empty"
+    - "css:[class*='empty']"
+  # 翻页（可选）
+  next_page:
+    - "css:.options-pages a:last-child"
+    - "css:.job-list-wrapper .options-pages a:last-child"
+
+# ------------------------------------------------------------
+# 岗位详情
+# ------------------------------------------------------------
+detail:
+  job_title:
+    - "css:.info-primary .name h1"
+    - "css:.job-banner .name h1"
+    - "css:.job-banner .name"
+    - "css:.job-detail-header .name"
+    - "css:.job-detail-box .job-name"
+  salary:
+    - "css:.info-primary .salary"
+    - "css:.job-banner .salary"
+    - "css:.job-detail-header .salary"
+  company_name:
+    - "css:.sider-company .company-info a[ka='job-detail-company_custompage']"
+    - "css:.sider-company .company-info a[title]"
+    - "css:.company-info-container .name"
+    - "css:.sider-company .name"
+    - "css:.job-banner .company-name"
+  jd_text:
+    - "css:.job-sec-text"
+    - "css:.job-detail-section .text"
+    - "css:[class*='job-sec'] .text"
+  jd_tags:
+    - "css:.job-tags span"
+    - "css:.tag-box span"
+  hr_name:
+    - "css:.job-boss-info .name"
+    - "css:.boss-info-attr .name"
+  hr_title:
+    - "css:.boss-info-attr"
+    - "css:.job-boss-info .title"
+    - "css:.boss-info-attr .title"
+  hr_active:
+    - "css:.job-boss-info .boss-active-time"
+    - "css:[class*='boss-active']"
+  address:
+    - "css:.info-primary .text-city"
+    - "css:.job-location"
+    - "css:.location-address"
+  # 「立即沟通」按钮（Phase 3 真实投递才使用，dry_run 下禁止点击）
+  chat_button:
+    - "css:.btn-startchat"
+    - "css:.op-btn-chat"
+    - "css:[class*='startchat']"
+
+# ------------------------------------------------------------
+# 风控 / 验证码特征（命中任意一个立即熔断）
+# ------------------------------------------------------------
+captcha:
+  url_keywords:
+    - "/security-check"
+    - "captcha"
+    - "verify"
+    - "risk-handle"
+  elements:
+    - "css:.verify-slider"
+    - "css:.nc_wrapper"
+    - "css:.geetest_panel"
+    - "css:[class*='captcha']"
+    - "css:[id*='captcha']"
+    - "css:.security-verify"
+    - "css:[class*='slider-verify']"
+  # 访问被拒 / 频率限制提示
+  blocked_text:
+    - "访问过于频繁"
+    - "请完成安全验证"
+    - "当前访问人数较多"
+
+# ------------------------------------------------------------
+# 聊天 / 未读消息（Phase 4：Concierge 轮询、读会话、发消息、发简历）
+#   每个字段都是候选选择器列表，按顺序尝试第一个命中的。
+# ------------------------------------------------------------
+chat:
+  # 会话列表项（2026-12 实测：.user-list > li > .friend-content-warp > .friend-content[d-c=会话id]）
+  conversation_item:
+    - "css:.user-list li"
+    - "css:.chat-item"
+    - "css:[class*='chat-list'] li"
+  # 会话唯一标识：依次尝试这些属性，都取不到则用「HR名|公司名」兜底
+  conversation_id_attrs:
+    - "d-c"
+    - "data-id"
+    - "data-uid"
+    - "data-key"
+    - "data-friendid"
+  conversation_hr_name:
+    - "css:.name-text"
+    - "css:.name"
+    - "css:.user-name"
+    - "css:[class*='name']"
+  conversation_company:
+    - "css:.name-box span:nth-of-type(2)"
+    - "css:.company-name"
+    - "css:.company"
+    - "css:[class*='company']"
+  conversation_job_title:
+    - "css:.job-name"
+    - "css:.position-name"
+    - "css:[class*='job']"
+  conversation_job_link:          # 会话里挂的岗位链接（取 href 解析 job_id）
+    - "css:a[href*='job_detail']"
+    - "css:a[href*='jobId=']"
+  conversation_preview:
+    - "css:.last-msg-text"
+    - "css:.last-msg"
+    - "css:.msg-content"
+  conversation_unread:
+    - "css:.notice-badge"
+    - "css:.unread-count"
+    - "css:[class*='unread']"
+  # 消息气泡（实测 li.message-item.item-myself = 我方，li.message-item.item-friend = HR）
+  message_item:
+    - "css:.message-item"
+    - "css:.chat-message"
+    - "css:[class*='msg-item']"
+  message_text:
+    - "css:.message-content"
+    - "css:.chat-text"
+    - "css:.text"
+  # 判定「我方发的」用的 class 关键字（消息元素的 class 里命中任意一个即视为 outbound）
+  mine_class_markers:
+    - "mine"
+    - "self"
+    - "right"
+    - "my-"
+  # 输入与发送
+  input_box:
+    - "css:.chat-input"
+    - "css:#chat-input"
+    - "css:[contenteditable='true']"
+    - "css:textarea"
+  send_button:
+    - "css:.btn-send"
+    - "css:[class*='send-btn']"
+    - "css:button[type='submit']"
+  # 发送附件简历
+  resume_button:
+    - "css:.btn-resume"
+    - "css:[class*='send-resume']"
+    - "css:.chat-op-resume"
+  resume_file_input:
+    - "css:input[type='file']"
+    - "css:.upload-resume input[type='file']"
+  resume_confirm:
+    - "css:.btn-confirm"
+    - "css:[class*='confirm-send']"
+    - "css:.dialog-btn-primary"
+  # 系统提示类消息（不作为 HR 提问处理）
+  system_markers:
+    - "已读"
+    - "撤回"
+    - "系统消息"
+    - "对方已"
+    - "以上是打招呼内容"
+    - "竞争者PK"        # 实测会话里会插卡片「你与该职位竞争者PK情况」
+    - "共人投递"
