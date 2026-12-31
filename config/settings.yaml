@@ -85,6 +85,14 @@ match:
   pass_score: 70                 # LLM 打了 pass 还需 >= 该分数才放行
   greeting_length: [60, 90]      # 打招呼语字数硬约束
   greeting_retries: 2            # 话术质检不通过时的重写次数
+  # 话术 A/B 变体：每次打分随机选一种风格，结果记到岗位 greeting_variant，用于回复率归因
+  greeting_variants:
+    - name: "project"
+      instruction: "先点出与 JD 最相关的一个项目成果（带数字），再说能解决什么。"
+    - name: "concise"
+      instruction: "尽量短、口语化，像随手发的消息，只保留一个最匹配的技术栈或项目名。"
+    - name: "jd"
+      instruction: "开头先呼应 JD 里的一个具体需求或痛点，再用一句话说明自己哪段经历对得上。"
   same_company_cooldown_days: 30 # 同公司 N 天内不重复处理（0 = 关闭）
   banned_words:                  # AI 模板腔禁用词，命中即判不合格
     - "贵司"

@@ -184,6 +184,7 @@ def api_state(db: Database = Depends(get_db)) -> dict[str, Any]:
         "job_counts": {status: db.count_jobs(status) for status in JOB_STATUSES},
         "job_total": db.count_jobs(),
         "funnel": db.funnel_stats(),
+        "greeting_stats": db.greeting_stats(),
         "pending": db.list_pending(limit=50),
         "pending_count": db.count_pending(),
         "awaiting_review": stats.get("state") == "awaiting_review",
@@ -265,6 +266,12 @@ def api_messages(
     conversation_id: str | None = None, limit: int = 50, db: Database = Depends(get_db)
 ) -> dict[str, Any]:
     return {"messages": db.list_messages(conversation_id=conversation_id, limit=max(1, min(limit, 200)))}
+
+
+@app.post("/api/messages/handle_all")
+def api_handle_all(db: Database = Depends(get_db)) -> dict[str, Any]:
+    handled = db.mark_all_handled()
+    return {"ok": True, "handled": handled, "pending_count": db.count_pending()}
 
 
 @app.post("/api/messages/{message_id}/handle")

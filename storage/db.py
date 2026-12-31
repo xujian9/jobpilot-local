@@ -141,6 +141,7 @@ class Database:
             ("fail_count", "INTEGER NOT NULL DEFAULT 0"),
             ("applied_at", "DATETIME"),
             ("followed_up_at", "DATETIME"),
+            ("greeting_variant", "TEXT"),
         ):
             if col not in cols:
                 self._conn.execute(f"ALTER TABLE applied_jobs ADD COLUMN {col} {ddl}")
@@ -279,6 +280,7 @@ class Database:
             "detail_url", "company_name", "job_title", "salary_range", "hr_active_status",
             "jd_text", "match_score", "match_reason", "greeting_sent", "status",
             "fail_stage", "fail_code", "fail_detail", "applied_at", "followed_up_at",
+            "greeting_variant",
         }
         bad = set(fields) - allowed
         if bad:
@@ -342,6 +344,33 @@ class Database:
             "interview": count("SELECT COUNT(*) FROM applied_jobs WHERE status = 'interview'"),
             "rejected": count("SELECT COUNT(*) FROM applied_jobs WHERE status = 'rejected'"),
         }
+
+    def greeting_stats(self) -> list[dict[str, Any]]:
+        """话术 A/B 归因：按变体统计真实投递数、回复数、约面数、拒绝数与回复率。"""
+        rows = self._conn.execute(
+            """
+            SELECT COALESCE(NULLIF(greeting_variant, ''), 'default') AS variant,
+                   SUM(CASE WHEN status IN ('applied','replied','interview','rejected') THEN 1 ELSE 0 END) AS applied,
+                   SUM(CASE WHEN status IN ('replied','interview') THEN 1 ELSE 0 END) AS replied,
+                   SUM(CASE WHEN status = 'interview' THEN 1 ELSE 0 END) AS interview,
+                   SUM(CASE WHEN status = 'rejected' THEN 1 ELSE 0 END) AS rejected
+            FROM applied_jobs
+            GROUP BY variant
+            ORDER BY applied DESC, variant
+            """
+        ).fetchall()
+        stats: list[dict[str, Any]] = []
+        for row in rows:
+            item = dict(row)
+            applied = int(item.get("applied") or 0)
+            replied = int(item.get("replied") or 0)
+            item["applied"] = applied
+            item["replied"] = replied
+            item["interview"] = int(item.get("interview") or 0)
+            item["rejected"] = int(item.get("rejected") or 0)
+            item["reply_rate"] = round(replied / applied * 100, 1) if applied else 0.0
+            stats.append(item)
+        return stats
 
     # ------------------------------------------------------------------
     # 自动跟进
@@ -561,6 +590,14 @@ class Database:
                 "UPDATE hr_messages SET handled = ? WHERE id = ?",
                 (1 if handled else 0, int(message_id)),
             )
+
+    def mark_all_handled(self) -> int:
+        """把所有待人工接管的消息标记为已处理，返回处理条数。"""
+        with self._tx() as cur:
+            cur.execute(
+                "UPDATE hr_messages SET handled = 1 WHERE needs_human = 1 AND handled = 0"
+            )
+            return int(cur.rowcount or 0)
 
     # ------------------------------------------------------------------
     # daily_stats

@@ -9,6 +9,7 @@
 from __future__ import annotations
 
 import json
+import random
 import re
 from typing import Any
 
@@ -33,7 +34,8 @@ SYSTEM_PROMPT = """你是一名资深求职顾问，同时负责「岗位匹配�
 3. 严禁使用这些模板腔词汇：{banned}
 4. 打招呼语 {min_len}~{max_len} 字（含标点），字数上限是硬约束：宁可贴近下限，绝不能超过 {max_len} 字；单段不换行，不用 Markdown 和表情符号。
 5. 必须引用画像里至少一个具体项目或技术栈，并呼应 JD 里的具体要求或痛点。
-6. 只输出一个 JSON 对象，不要任何解释。"""
+6. 本次话术风格要求：{variant_instruction}
+7. 只输出一个 JSON 对象，不要任何解释。"""
 
 USER_PROMPT_TEMPLATE = """候选人画像（唯一事实来源）：
 {profile_json}
@@ -76,6 +78,7 @@ class MatchResult(BaseModel):
     greeting: str = ""
     greeting_ok: bool = True
     violations: list[str] = Field(default_factory=list)
+    variant: str = ""
 
     @model_validator(mode="before")
     @classmethod
@@ -254,10 +257,29 @@ def _build_user_prompt(
     )
 
 
-def _system_prompt(match_cfg: dict[str, Any]) -> str:
+def pick_variant(match_cfg: dict[str, Any]) -> dict[str, str]:
+    """随机挑一个话术变体（A/B 测试）；未配置时返回 default。"""
+    variants = [
+        v for v in (match_cfg.get("greeting_variants") or []) if isinstance(v, dict) and v.get("name")
+    ]
+    if not variants:
+        return {"name": "default", "instruction": "无额外要求，按铁律自然表达。"}
+    chosen = random.choice(variants)
+    return {
+        "name": str(chosen.get("name") or "default"),
+        "instruction": str(chosen.get("instruction") or "无额外要求，按铁律自然表达。"),
+    }
+
+
+def _system_prompt(match_cfg: dict[str, Any], variant_instruction: str = "") -> str:
     low, high = match_cfg.get("greeting_length", [60, 90])
     banned = match_cfg.get("banned_words") or DEFAULT_BANNED_WORDS
-    return SYSTEM_PROMPT.format(banned="、".join(banned), min_len=low, max_len=high)
+    return SYSTEM_PROMPT.format(
+        banned="、".join(banned),
+        min_len=low,
+        max_len=high,
+        variant_instruction=variant_instruction or "无额外要求，按铁律自然表达。",
+    )
 
 
 def score_job(
@@ -265,11 +287,14 @@ def score_job(
     job: dict[str, Any],
     llm: LLMClient,
     match_cfg: dict[str, Any],
+    variant: dict[str, str] | None = None,
 ) -> MatchResult:
     """调用 LLM 完成打分与话术；话术质检不过则带着问题反馈重写。"""
-    system = _system_prompt(match_cfg)
+    variant = variant or pick_variant(match_cfg)
+    system = _system_prompt(match_cfg, variant.get("instruction", ""))
     user_prompt = _build_user_prompt(profile, job, match_cfg)
     result = MatchResult.model_validate(llm.chat_json(system, user_prompt))
+    result.variant = variant.get("name", "default")
 
     retries = int(match_cfg.get("greeting_retries", 2))
     attempt = 0
@@ -287,6 +312,7 @@ def score_job(
             max_len=match_cfg.get("greeting_length", [60, 90])[1],
         )
         result = MatchResult.model_validate(llm.chat_json(system, user_prompt + feedback))
+        result.variant = variant.get("name", "default")
 
     result.greeting_ok = result.passed and not result.violations
     return result
@@ -329,6 +355,7 @@ def process_job(
         "score": None,
         "greeting": "",
         "greeting_len": 0,
+        "variant": "",
     }
 
     # 1) 零 Token 硬过滤
@@ -373,6 +400,7 @@ def process_job(
     record["stage"] = "passed"
     record["greeting"] = result.greeting
     record["greeting_len"] = greeting_length(result.greeting)
+    record["variant"] = result.variant
     if dry_run:
         record["decision"] = "dry_run"
         db.update_job(
@@ -381,6 +409,7 @@ def process_job(
             match_score=result.score,
             match_reason=result.reason,
             greeting_sent=result.greeting,
+            greeting_variant=result.variant,
         )
     else:
         record["decision"] = "approved"
@@ -389,5 +418,6 @@ def process_job(
             match_score=result.score,
             match_reason=result.reason,
             greeting_sent=result.greeting,
+            greeting_variant=result.variant,
         )
     return record

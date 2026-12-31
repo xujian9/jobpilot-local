@@ -185,6 +185,12 @@ html[data-theme="dark"] .i-moon{display:none}
 .fstep .fk{font-size:11px;color:var(--muted)}
 .fstep .fv{font-size:19px;font-weight:650;margin-top:2px;font-variant-numeric:tabular-nums;line-height:1.2}
 .fstep .fr{font-size:11px;color:var(--muted);margin-top:2px}
+.variant-wrap{margin-top:14px;padding-top:14px;border-top:1px dashed var(--border)}
+.variant-stats{display:flex;flex-wrap:wrap;gap:8px}
+.vstat{background:var(--surface-2);border:1px solid var(--border);border-radius:10px;padding:8px 12px;min-width:160px;flex:1 1 160px}
+.vstat .vn{font-size:12px;color:var(--muted);letter-spacing:.02em}
+.vstat .vv{font-size:18px;font-weight:650;margin-top:2px;font-variant-numeric:tabular-nums;line-height:1.2}
+.vstat .vs{font-size:11px;color:var(--muted);margin-top:3px}
 .dotc{width:8px;height:8px;border-radius:50%;display:inline-block;flex:none}
 
 /* ---------- 表单与按钮 ---------- */
@@ -437,6 +443,10 @@ tr.detail-row td{padding:0 12px 14px;background:var(--surface-2)}
       <div class="funnel-bar" id="funnelBar"></div>
       <div class="funnel-legend" id="funnelLegend"></div>
       <div class="funnel-steps" id="funnelSteps"></div>
+      <div class="variant-wrap" id="variantWrap" style="display:none">
+        <div class="funnel-title"><span>话术 A/B 归因</span><span>回复率 = (已回复 + 约面) / 真实投递</span></div>
+        <div class="variant-stats" id="variantStats"></div>
+      </div>
     </div>
   </section>
 
@@ -506,7 +516,7 @@ tr.detail-row td{padding:0 12px 14px;background:var(--surface-2)}
 
     <div class="side-stack">
       <section class="card">
-        <div class="card-head"><h2>待人工接管</h2><span id="pendingCount" class="pill">0</span></div>
+        <div class="card-head"><h2>待人工接管 <span id="pendingCount" class="pill">0</span></h2><button id="btnHandleAll" class="btn ghost sm" type="button">全部标记已处理</button></div>
         <div id="pending"></div>
       </section>
       <section class="card">
@@ -802,6 +812,20 @@ function renderOverview(s){
     return `<div class="fstep"><div class="fk">${esc(k)}</div><div class="fv">${n}</div><div class="fr">占浏览 ${rate}</div></div>`;
   }).join('');
   setIfChanged($('funnelSteps'), stepHtml);
+
+  const vs = s.greeting_stats || [];
+  if(vs.length){
+    $('variantWrap').style.display = '';
+    const vHtml = vs.map(v => `
+      <div class="vstat">
+        <div class="vn">${esc(v.variant || 'default')}</div>
+        <div class="vv">${esc(v.reply_rate)}%</div>
+        <div class="vs">投递 ${Number(v.applied) || 0} · 回复 ${Number(v.replied) || 0} · 约面 ${Number(v.interview) || 0} · 拒绝 ${Number(v.rejected) || 0}</div>
+      </div>`).join('');
+    setIfChanged($('variantStats'), vHtml);
+  }else{
+    $('variantWrap').style.display = 'none';
+  }
 }
 
 // ---------------- 操作台 ----------------
@@ -904,8 +928,10 @@ function setUploadOpen(open){
 function renderPending(s){
   const list = s.pending || [];
   $('pendingCount').textContent = s.pending_count ?? list.length;
+  $('btnHandleAll').style.display = list.length ? '' : 'none';
   const html = list.length ? list.map(m => {
     const type = m.escalate_type || 'other';
+    const copyText = `${m.company_name || '未知公司'} · ${m.hr_name || 'HR'}${m.job_title ? ' · ' + m.job_title : ''}\n${m.content || ''}${m.reason ? '\n升级原因：' + m.reason : ''}`;
     return `
       <div class="msg-card">
         <div class="msg-top">
@@ -917,7 +943,10 @@ function renderPending(s){
         </div>
         <div class="msg-content">${esc(m.content || '')}</div>
         ${m.reason ? `<div class="msg-reason">升级原因：${esc(m.reason)}</div>` : ''}
-        <div class="msg-actions"><button class="btn ghost sm" type="button" data-handle="${Number(m.id)}">标记已处理</button></div>
+        <div class="msg-actions">
+          <button class="btn ghost sm" type="button" data-copy-msg="${esc(copyText)}">复制消息</button>
+          <button class="btn ghost sm" type="button" data-handle="${Number(m.id)}">标记已处理</button>
+        </div>
       </div>`;
   }).join('') : `<div class="empty">${ICON.check}当前没有需要人工接管的消息</div>`;
   setIfChanged($('pending'), html);
@@ -1198,13 +1227,32 @@ $('btnCopyLogs').onclick = async () => {
   const ok = await copyText(lastLogsRaw.join('\n'));
   toast(ok ? '日志已复制' : '复制失败，请手动选择', !ok);
 };
+$('btnHandleAll').onclick = async () => {
+  const btn = $('btnHandleAll');
+  btn.disabled = true;
+  try{
+    const r = await api('/api/messages/handle_all', { method: 'POST' });
+    toast(r && r.handled ? `已处理 ${r.handled} 条消息` : '没有待处理消息');
+    await refresh();
+  }catch(err){
+    toast(err.message, true);
+  }finally{
+    btn.disabled = false;
+  }
+};
 
-// 全局委托：复制命令 / 标记已处理
+// 全局委托：复制命令 / 复制消息 / 标记已处理
 document.addEventListener('click', async (e) => {
   const copyBtn = e.target.closest('[data-copy]');
   if(copyBtn){
     const ok = await copyText(copyBtn.dataset.copy || '');
     toast(ok ? '已复制命令' : '复制失败，请手动选择', !ok);
+    return;
+  }
+  const copyMsgBtn = e.target.closest('[data-copy-msg]');
+  if(copyMsgBtn){
+    const ok = await copyText(copyMsgBtn.dataset.copyMsg || '');
+    toast(ok ? '消息已复制' : '复制失败，请手动选择', !ok);
     return;
   }
   const handleBtn = e.target.closest('[data-handle]');
