@@ -102,8 +102,62 @@ class MatchResult(BaseModel):
 # ----------------------------------------------------------------------
 # 硬过滤（零 Token）
 # ----------------------------------------------------------------------
+# 否定前缀：关键词前面紧跟这些词时视为「被否定」，不判命中（如「非外包」「不驻场」「无需驻场」）
+NEGATION_WORDS = (
+    "并非", "不是", "不接受", "不涉及", "不包含", "不包括", "不做", "不搞",
+    "不含", "无需", "无须", "没有", "拒绝", "避免", "非", "不", "无", "免", "没",
+)
+_SENTENCE_BREAKS = re.compile(r"[，,。；;！!？?\n]")
+
+
+def _negated(text_before: str) -> bool:
+    """判断关键词前面的文本是否构成否定（只看同一句内、紧邻的否定前缀）。"""
+    # 标点隔开则否定不作用于本词（如「不加班，外包勿扰」里的外包仍然命中）
+    stripped = text_before.rstrip(" \t　:：/、-")
+    if not stripped or _SENTENCE_BREAKS.search(stripped[-1:]):
+        return False
+    seg = _SENTENCE_BREAKS.split(stripped)[-1][-8:]
+    for neg in NEGATION_WORDS:
+        idx = seg.rfind(neg)
+        if idx < 0:
+            continue
+        # 否定词紧邻关键词（或只隔 1~2 个字，如「非人力外包」「不接受人力外包」）
+        gap = seg[idx + len(neg):]
+        if len(gap) <= 2 and "的" not in gap:
+            return True
+    return False
+
+
+def keyword_hit(text: str, keyword: str) -> bool:
+    """关键词是否命中：跳过被否定的出现，ASCII 关键词要求词边界。"""
+    if not text or not keyword:
+        return False
+    text_l = str(text).lower()
+    kw_l = str(keyword).lower()
+    ascii_kw = bool(re.fullmatch(r"[a-z0-9+#._-]+", kw_l))
+    start = 0
+    while True:
+        idx = text_l.find(kw_l, start)
+        if idx < 0:
+            return False
+        end = idx + len(kw_l)
+        if ascii_kw:
+            before = text_l[idx - 1] if idx > 0 else ""
+            after = text_l[end] if end < len(text_l) else ""
+            if (before and re.match(r"[a-z0-9]", before)) or (after and re.match(r"[a-z0-9]", after)):
+                start = idx + 1
+                continue
+        if _negated(text_l[:idx]):
+            start = end
+            continue
+        return True
+
+
 def hard_filter(job: dict[str, Any], scan_cfg: dict[str, Any]) -> str | None:
-    """命中黑名单或 HR 长期不活跃则返回淘汰原因，否则返回 None。"""
+    """命中黑名单或 HR 长期不活跃则返回淘汰原因，否则返回 None。
+
+    黑名单支持否定词（「非外包」「不驻场」不误杀）与 ASCII 词边界（避免短词误伤）。
+    """
     blacklist = scan_cfg.get("blacklist_keywords", [])
     inactive = scan_cfg.get("inactive_hr_markers", [])
 
@@ -112,10 +166,10 @@ def hard_filter(job: dict[str, Any], scan_cfg: dict[str, Any]) -> str | None:
     hr_active = job.get("hr_active_status") or ""
 
     for kw in blacklist:
-        if kw and kw in company:
+        if keyword_hit(company, kw):
             return f"公司名命中黑名单「{kw}」"
     for kw in blacklist:
-        if kw and kw in jd_text:
+        if keyword_hit(jd_text, kw):
             return f"JD 命中黑名单「{kw}」"
     for marker in inactive:
         if marker and marker in hr_active:

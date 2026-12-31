@@ -36,9 +36,22 @@ VALID_INTENTS = (INTENT_ASK_RESUME, INTENT_ROUTINE_QA, INTENT_ESCALATE)
 
 # 命中即升级人工的子类型，用于决定推送事件与岗位状态
 ESCALATE_INTERVIEW = "interview"
+ESCALATE_CONTACT = "contact"
 
 MAX_MESSAGE_CHARS = 1000
 MAX_CONTEXT_MESSAGES = 5
+
+# 联系方式识别（自动回复里命中即删句；HR 消息命中即升级人工）
+_PHONE_RE = re.compile(r"(?<!\d)(?:\+?86[-\s]?)?1[3-9]\d(?:[-\s]?\d{4}){2}(?!\d)")
+_EMAIL_RE = re.compile(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}")
+_CONTACT_ID_RE = re.compile(
+    r"(?i)(?:微信|weixin|wechat|vx|v信|qq|扣扣)\s*(?:号|id)?\s*[:：]?\s*[A-Za-z0-9_-]{5,}"
+)
+_SENTENCE_RE = re.compile(r"[^。！？!?；;\n]+[。！？!?；;]?")
+DEFAULT_CONTACT_WORDS = (
+    "微信", "weixin", "wechat", "vx", "v信", "qq", "手机号", "电话", "邮箱",
+    "联系方式", "加我", "私聊", "加个好友",
+)
 
 SYSTEM_PROMPT = """你是求职 Agent 的「收件箱管家」，负责判断 HR 的最新消息该怎么处理。
 
@@ -51,6 +64,7 @@ SYSTEM_PROMPT = """你是求职 Agent 的「收件箱管家」，负责判断 HR
 - 只能依据事实库回答，禁止编造任何数字、经历、时间或承诺。
 - 事实库没有答案就必须 escalate，不许猜、不许含糊带过。
 - routine_qa 的 answer 只能是 {min_len}~{max_len} 字的口语短句，单段不换行，不用 Markdown 和表情符号。
+- 严禁在回复中提供或索要手机号、微信号、邮箱等任何联系方式，也不得主动提出交换联系方式。
 - 只输出一个 JSON 对象，不要任何解释。"""
 
 USER_PROMPT_TEMPLATE = """候选人事实库（唯一事实来源）：
@@ -86,6 +100,7 @@ class IntentResult(BaseModel):
     answer: str = ""
     reason: str = ""
     violations: list[str] = Field(default_factory=list)
+    sanitized: list[str] = Field(default_factory=list)
 
     @field_validator("intent", mode="before")
     @classmethod
@@ -97,7 +112,7 @@ class IntentResult(BaseModel):
     @classmethod
     def _normalize_type(cls, v: Any) -> str:
         text = str(v or "").strip().lower()
-        return text if text in {"interview", "salary", "tech_deep", "other"} else "other"
+        return text if text in {"interview", "salary", "tech_deep", "contact", "other"} else "other"
 
     @field_validator("fact_key", "answer", "reason", mode="before")
     @classmethod
@@ -119,6 +134,11 @@ def classify_by_rules(text: str, cfg: dict[str, Any]) -> tuple[str | None, str]:
         if kw and str(kw).lower() in content:
             esc_type = "interview" if _looks_like_interview(content) else "other"
             return INTENT_ESCALATE, esc_type
+
+    # 联系方式：HR 主动提出交换 → 升级人工（不自动答应也不自动拒绝）
+    for kw in cfg.get("contact_keywords", []) or []:
+        if kw and str(kw).lower() in content:
+            return INTENT_ESCALATE, ESCALATE_CONTACT
 
     for kw in cfg.get("resume_keywords", []) or []:
         if kw and str(kw).lower() in content:
@@ -176,6 +196,37 @@ def reply_length(text: str) -> int:
     return len(re.sub(r"\s+", "", text or ""))
 
 
+def has_contact(text: str, contact_words: list[str] | tuple[str, ...] | None = None) -> bool:
+    """是否包含手机号/邮箱/微信号/QQ号，或出现交换联系方式的措辞。"""
+    content = text or ""
+    if not content:
+        return False
+    if _PHONE_RE.search(content) or _EMAIL_RE.search(content) or _CONTACT_ID_RE.search(content):
+        return True
+    words = contact_words if contact_words is not None else DEFAULT_CONTACT_WORDS
+    low = content.lower()
+    return any(w and str(w).lower() in low for w in words)
+
+
+def sanitize_outbound(
+    text: str, contact_words: list[str] | tuple[str, ...] | None = None
+) -> tuple[str, list[str]]:
+    """自动回复脱敏：删掉包含联系方式的整句，返回 (清理后文本, 被删句子列表)。"""
+    raw = (text or "").strip()
+    if not raw:
+        return "", []
+    kept: list[str] = []
+    removed: list[str] = []
+    for sentence in _SENTENCE_RE.findall(raw):
+        if has_contact(sentence, contact_words):
+            removed.append(sentence.strip())
+        else:
+            kept.append(sentence)
+    if not removed:
+        return raw, []
+    return "".join(kept).strip(), removed
+
+
 def verify_answer(
     answer: str, profile: dict[str, Any], cfg: dict[str, Any], resume_text: str = ""
 ) -> list[str]:
@@ -196,6 +247,9 @@ def verify_answer(
         violations.append("包含换行")
     if re.search(r"(\*\*|##|```)", text):
         violations.append("包含 Markdown 符号")
+
+    if has_contact(text, cfg.get("outbound_contact_words")):
+        violations.append("包含联系方式（手机号/邮箱/微信号等）")
 
     hit = [w for w in cfg.get("promise_words", []) or [] if w and w in text]
     if hit:
@@ -257,6 +311,9 @@ class Concierge:
             result = IntentResult(intent=intent, escalate_type=esc_type, reason="命中关键词规则")
             if esc_type == "greeting":
                 result.answer = str(self.cfg.get("greeting_reply", "")).strip()
+                result.answer, result.sanitized = sanitize_outbound(
+                    result.answer, self.cfg.get("outbound_contact_words")
+                )
                 result.fact_key = "__greeting__"
                 result.violations = verify_answer(
                     result.answer, self.profile, self.cfg, self.resume_text
@@ -288,6 +345,12 @@ class Concierge:
             )
 
         if result.intent == INTENT_ROUTINE_QA:
+            # 先删掉含联系方式的句子，再做防幻觉校验（删后字数不达标会自然降级人工）
+            result.answer, result.sanitized = sanitize_outbound(
+                result.answer, self.cfg.get("outbound_contact_words")
+            )
+            if result.sanitized:
+                logger.info(f"回复含联系方式，已删除 {len(result.sanitized)} 句：{result.sanitized}")
             result.violations = self._check_grounding(result)
         return result
 
@@ -410,6 +473,8 @@ class Concierge:
             try:
                 self.adapter.send_resume(conv, path)
             except Exception as exc:  # noqa: BLE001 - ChatError / 结构变化一律转人工
+                if type(exc).__name__ == "CaptchaDetectedError":
+                    raise  # 验证码交给上层冻结，不降级为普通失败
                 return self._escalate(conv, record, f"发送简历失败：{exc}", "other", context)
             record["action"] = "resume_sent"
             record["reply"] = f"[已发送附件简历] {path.name}"
@@ -429,6 +494,9 @@ class Concierge:
         record["intent"] = INTENT_ROUTINE_QA
         record["reply"] = result.answer
         record["reason"] = result.reason
+        if result.sanitized:
+            note = f"已删除含联系方式的句子 {len(result.sanitized)} 句"
+            record["reason"] = f"{result.reason}；{note}" if result.reason else note
         if self.dry_run:
             record["action"] = "dry_run"
             logger.info(f"[dry_run] 不发送回复：{conv.get('company_name')} | {result.answer}")
@@ -436,6 +504,8 @@ class Concierge:
         try:
             self.adapter.send_message(conv, result.answer)
         except Exception as exc:  # noqa: BLE001
+            if type(exc).__name__ == "CaptchaDetectedError":
+                raise
             return self._escalate(conv, record, f"发送回复失败：{exc}", "other", context)
         record["action"] = "auto_replied"
         self._after_send(record)
@@ -468,6 +538,8 @@ class Concierge:
             try:
                 messages = self.adapter.read_conversation(conv)
             except Exception as exc:  # noqa: BLE001 - 读不到会话就跳过，不影响其他会话
+                if type(exc).__name__ == "CaptchaDetectedError":
+                    raise
                 logger.warning(f"读取会话失败 {conv.get('conversation_id')}: {exc}")
                 continue
 

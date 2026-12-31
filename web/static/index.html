@@ -552,7 +552,7 @@ const FUNNEL = [
   ['scanned', '已抓取', '--st-scanned'],
   ['skipped', '已淘汰', '--st-skipped'],
 ];
-const STATE_LABELS = { idle: '空闲', running: '运行中', awaiting_review: '待验收', captcha_paused: '验证码挂起', quota_reached: '配额已满' };
+const STATE_LABELS = { idle: '空闲', running: '运行中', awaiting_review: '待验收', captcha_paused: '验证码挂起', captcha_frozen: '验证码冻结', quota_reached: '配额已满' };
 const MODE_LABELS = { auto: '巡航投递', inbox: '处理收件箱', inbox_loop: '持续托管收件箱' };
 const ESCALATE_LABELS = { interview: '面试邀请', salary: '薪资沟通', tech_deep: '技术深问', other: '其他' };
 
@@ -692,6 +692,16 @@ function renderBanners(s){
         </div>
       </div>`);
   }
+  if(s.guardian && s.guardian.frozen_today){
+    parts.push(`
+      <div class="banner danger">
+        <div class="b-icon">${ICON.shield}</div>
+        <div style="min-width:0;flex:1">
+          <h3>今日已因验证码冻结</h3>
+          <p>命中验证码是封号前兆，今天不再巡航/投递/处理收件箱，请明天再运行。如已确认账号安全，可在配置中关闭 <code>guardian.freeze_after_captcha</code>。</p>
+        </div>
+      </div>`);
+  }
   if(st === 'captcha_paused'){
     parts.push(`
       <div class="banner danger">
@@ -728,7 +738,7 @@ function renderOverview(s){
   const pct = limit ? Math.min(100, Math.round(used / limit * 100)) : 0;
   const st = t.state || 'idle';
   const stLabel = STATE_LABELS[st] || st;
-  const stCls = st === 'idle' ? '' : (st === 'awaiting_review' || st === 'quota_reached' ? 'warn' : (st === 'captcha_paused' ? 'danger' : 'ok'));
+  const stCls = st === 'idle' ? '' : (st === 'awaiting_review' || st === 'quota_reached' ? 'warn' : ((st === 'captcha_paused' || st === 'captcha_frozen') ? 'danger' : 'ok'));
   const running = !!(s.runner && s.runner.running);
   const pending = Number(s.pending_count) || 0;
 

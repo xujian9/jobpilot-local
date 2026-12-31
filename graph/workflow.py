@@ -84,6 +84,13 @@ class PilotWorkflow:
             self.db.set_state("idle")
             return {"status": "finished", "note": f"已处理 {processed}/{limit} 条"}
 
+        # 验证码当日冻结：命中后当天不再继续（恢复运行也要等次日）
+        if self.guardian.frozen_today():
+            msg = "今日已因验证码冻结，任务停止；请明天再运行"
+            logger.warning(msg)
+            self.db.set_state("captcha_frozen")
+            return {"status": "frozen", "note": msg}
+
         if not self.guardian.in_work_window():
             logger.info(f"不在作息窗口内 | {self.guardian.status_line()}")
             self.db.set_state("idle")
@@ -119,6 +126,7 @@ class PilotWorkflow:
             jobs = self.adapter.scan(state.get("keywords", []), limit=batch)
         except CaptchaDetectedError as exc:
             logger.error(f"巡航命中风控：{exc}")
+            self.guardian.captcha_freeze()
             self.notifier.send("captcha", "巡航命中验证码，任务已挂起", str(exc))
             self.db.set_state("captcha_paused")
             # 挂起：人工在浏览器里过验证后，用 --continue 恢复，本节点会重新执行
@@ -160,6 +168,7 @@ class PilotWorkflow:
             self.adapter.apply(job, greeting)
         except CaptchaDetectedError as exc:
             logger.error(f"投递命中风控：{exc}")
+            self.guardian.captcha_freeze()
             self.notifier.send("captcha", "投递命中验证码，任务已挂起", f"{exc}\n岗位：{job_id}")
             self.db.set_state("captcha_paused")
             # 注意：恢复后本节点会重试投递，若验证码前消息已发出，可能出现重复打招呼
@@ -248,7 +257,7 @@ class PilotWorkflow:
     # ------------------------------------------------------------------
     def _route_after_guard(self, state: PilotState) -> str:
         status = state.get("status")
-        if status == "finished":
+        if status in ("finished", "frozen"):
             return END
         if status in ("waiting_window", "quota_reached"):
             return "sleep"

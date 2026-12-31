@@ -20,6 +20,10 @@ config/settings.local.yaml
 .workbuddy-ai/
 *.log
 
+# 本地生成的视频素材（体积大，不入库）
+*.mp4
+promo/
+
 # IDE
 .vscode/
 .idea/

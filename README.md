@@ -12,8 +12,8 @@
 - **真实浏览器巡航（Phase 1）**：通过 CDP 接管真实 Chrome（DrissionPage），持久化用户目录复用登录态；抓取岗位列表 + 详情页 JD，清洗反爬噪音。
 - **零 Token 硬过滤**：公司名/JD 黑名单（外包、驻场…）、HR 活跃度、薪资区间等在调用 LLM 前先筛掉。
 - **匹配打分与话术生成（Phase 2）**：LLM 按画像给岗位打分并给出理由；通过后生成 60~90 字打招呼语，带**质检 + 重写**（字数硬约束、禁用 AI 模板腔词、必须引用简历中的具体项目/数据）。
-- **风控与作息（Phase 3）**：`guardian.py` 限制工作时间窗口、每日投递配额、连续操作后强制休眠；命中验证码立即熔断并落盘状态，可 `--continue` 从 LangGraph checkpoint 恢复。
-- **消息托管（Phase 4）**：轮询未读会话，意图分类——纯打招呼零 Token 固定回复、索要简历自动发附件、涉及面试/薪资等敏感话题升级人工接管，越权承诺词一律拦截。
+- **风控与作息（Phase 3）**：`guardian.py` 限制工作时间窗口、每日投递配额、每日轮次与轮间冷却、城市数量上限、连续操作后强制休眠；**命中验证码立即熔断并冻结当日运行**（验证码是封号前兆），可 `--continue` 从 LangGraph checkpoint 恢复。
+- **消息托管（Phase 4）**：轮询未读会话，意图分类——纯打招呼零 Token 固定回复、索要简历自动发附件（发送后校验简历卡片/气泡出现）、涉及面试/薪资/联系方式等敏感话题升级人工接管；越权承诺词一律拦截；**自动回复出现手机号/邮箱/微信号时自动删句**，不主动交换联系方式。
 - **本地面板（Phase 4）**：FastAPI + 单页控制台（`127.0.0.1:8765`，前端在 `web/static/index.html`），支持明暗主题、拖拽上传简历、一键启停、岗位漏斗与筛选展开、待接管消息处理、失败诊断与实时日志。
 
 ## 架构
@@ -56,6 +56,7 @@
 .
 ├── main.py                     # CLI 入口（各 Phase 命令）
 ├── requirements.txt
+├── ROADMAP.md                  # 优化改进方案（P0/P1/P2 与安全边界）
 ├── config/
 │   ├── settings.yaml           # 全局配置（LLM / 浏览器 / 风控 / 匹配 / 托管 / 面板）
 │   └── selectors/platform.yaml # 招聘平台 DOM 选择器（页面改版只改这里）
@@ -66,7 +67,7 @@
 │   ├── profiler.py             # 简历解析 → 画像
 │   ├── matcher.py              # 打分 + 话术生成 + 质检重写
 │   ├── concierge.py            # 未读消息分类 / 自动回复 / 发简历 / 升级人工
-│   ├── guardian.py             # 作息窗口、每日配额、强制休眠
+│   ├── guardian.py             # 作息窗口、每日配额、轮次冷却、城市上限、验证码冻结、强制休眠
 │   └── llm.py                  # OpenAI 兼容 LLM 客户端
 ├── graph/workflow.py           # LangGraph 全自动状态机（checkpoint 可恢复）
 ├── storage/db.py               # SQLite 表结构与读写
@@ -115,6 +116,9 @@ python main.py --status
 
 - **首次投递人工验收**：第一条真实投递成功后状态机会停在 `awaiting_review`，请到浏览器会话核对发送话术的气泡——确认已送达执行 `python main.py --continue`，若未送达执行 `python main.py --continue --reject` 回滚该岗位状态并扣减计数。验收通过后（`first_apply_reviewed` 标记）后续投递不再暂停。可通过 `workflow.require_first_apply_review: false` 关闭。
 - **投递失败诊断**：每次失败会记录卡在哪一步（`stage/code/detail`，如 `find_chat_button/button_missing`、`verify_bubble/bubble_not_found`），可在 `python main.py --status` 的「最近投递失败」与面板岗位库的「诊断」列查看。
+- **频率护栏**：真实投递模式下 `--auto` 受 `guardian.rounds_per_day`（默认 1 轮/日）与 `round_cooldown_hours`（默认 4 小时）限制，`--status` 与面板可看今日轮次、冷却剩余与冻结状态；多城市轮换列表 `scan.city_codes` 受 `guardian.max_cities`（默认 5）限制。
+- **验证码当日冻结**：任意命令命中验证码后记录当日冻结，当天不再允许 `--scan` / `--auto` / `--inbox` / `--continue`，次日自动恢复。如已人工确认账号安全，可将 `guardian.freeze_after_captcha` 设为 `false`。
+- **黑名单否定词**：`scan.blacklist_keywords` 支持「非外包」「不驻场」「无需驻场」等否定写法不误杀，ASCII 关键词按词边界匹配。
 
 ## 配置要点（`config/settings.yaml`）
 
@@ -123,13 +127,14 @@ python main.py --status
 | `dry_run` / `debug` | 演习开关 / 调试开关（放宽作息与延迟） |
 | `llm.*` | OpenAI 兼容接口（DeepSeek、Qwen、Moonshot、Gemini 等均可） |
 | `scan.city_code` | 站点城市码（如 `101210100` 杭州、`101010100` 北京） |
-| `scan.blacklist_keywords` | 命中即淘汰的公司/JD 关键词 |
+| `scan.city_codes` | 可选的多城市轮换列表（留空只用 `city_code`，数量受 `guardian.max_cities` 限制） |
+| `scan.blacklist_keywords` | 命中即淘汰的公司/JD 关键词（支持否定词，如「非外包」不误杀） |
 | `match.pass_score` | 放行分数线（默认 70） |
 | `match.greeting_length` | 打招呼语字数区间（默认 60~90） |
 | `match.banned_words` | 话术禁用词（AI 模板腔） |
-| `guardian.*` | 工作时段、每日配额、强制休眠 |
+| `guardian.*` | 工作时段、每日配额、每日轮次与轮间冷却、城市上限、验证码当日冻结、强制休眠 |
 | `workflow.require_first_apply_review` | 首次真实投递后是否暂停等待人工验收（默认 `true`） |
-| `concierge.*` | 自动回复字数、升级人工关键词、越权承诺词 |
+| `concierge.*` | 自动回复字数、升级人工关键词、越权承诺词、联系方式关键词与回复脱敏词表 |
 | `web.*` | 面板监听地址与端口（默认仅本机） |
 
 ## 数据与隐私
@@ -141,7 +146,9 @@ python main.py --status
 
 - 招聘平台页面结构与反爬策略会不定期变化，`config/selectors/platform.yaml` 与 `browser/platform_adapter.py` 中的清洗逻辑需随页面更新维护。
 - 当前每个关键词只解析搜索结果第一页的卡片，候选岗位容易枯竭，`scan.max_pages` 尚未实际生效。
-- 「发送附件简历」链路与未读角标选择器仅在部分场景下实测过，使用前建议先小流量验证。
+- 「发送附件简历」已加入发送后气泡/卡片确认（未确认即降级人工接管），但上传控件与简历卡片选择器尚未在真实会话里全链路实测，首次使用请盯一下。
+- 未读角标选择器仅在无未读会话的场景下验证过，首次遇到 HR 主动回复时建议核对面板/日志。
+- 当前项目没有自动化测试目录，关键逻辑靠运行验证；欢迎补充单元测试（见 `ROADMAP.md`）。
 
 ## License
 

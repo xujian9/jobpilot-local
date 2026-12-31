@@ -205,6 +205,19 @@ class PlatformAdapter:
     # ------------------------------------------------------------------
     # 搜索与列表
     # ------------------------------------------------------------------
+    def _cities(self) -> list[str]:
+        """城市码列表：优先 scan.city_codes，回退 scan.city_code，并限制 guardian.max_cities。"""
+        codes = [str(c).strip() for c in (self.scan_cfg.get("city_codes") or []) if str(c).strip()]
+        if not codes:
+            code = str(self.scan_cfg.get("city_code") or "").strip()
+            codes = [code] if code else []
+        guardian_cfg = self.driver.settings.get("guardian", {}) or {}
+        max_cities = int(guardian_cfg.get("max_cities", 5) or 0)
+        if max_cities > 0 and len(codes) > max_cities:
+            logger.warning(f"配置了 {len(codes)} 个城市码，超过上限 {max_cities}，只使用前 {max_cities} 个")
+            codes = codes[:max_cities]
+        return codes
+
     def search(self, keyword: str, city: str | None = None) -> None:
         """按关键词打开搜索结果页。直接走 URL，行为与用户复制链接一致。"""
         tab = self.driver.tab
@@ -702,29 +715,70 @@ class PlatformAdapter:
         logger.success(f"已回复 {conv.get('company_name') or conv.get('hr_name') or conv.get('conversation_id')}")
         return True
 
-    def send_resume(self, conv: dict[str, Any], resume_path: str | Path) -> bool:
-        """发送附件简历：点「发送简历」→ 上传文件 →（可选）确认发送。
+    def _count_outbound(self, tab) -> int:
+        """当前会话里我方消息气泡数量（用于判断发送后是否新增了气泡）。"""
+        chat_sel = self._chat_scope()
+        markers = chat_sel.get("mine_class_markers", [])
+        count = 0
+        for item in self.driver.find_all(tab, chat_sel.get("message_item", [])):
+            try:
+                cls = str(item.attr("class") or "").lower()
+            except Exception:  # noqa: BLE001
+                cls = ""
+            if any(marker in cls for marker in markers):
+                count += 1
+        return count
 
-        找不到上传控件时抛 ChatError，由 Concierge 降级为人工接管，绝不瞎点。
+    def _wait_resume_sent(self, tab, before_count: int, timeout: float = 8.0) -> bool:
+        """发送简历后确认：出现简历卡片/文件标记，或我方消息气泡数量增加。"""
+        chat_sel = self._chat_scope()
+        markers = chat_sel.get("resume_sent_marker", [])
+        deadline = time.time() + timeout
+        while time.time() < deadline:
+            try:
+                if markers and self.driver.find(tab, markers, timeout=0.3):
+                    return True
+                if self._count_outbound(tab) > before_count:
+                    return True
+            except Exception:  # noqa: BLE001
+                pass
+            time.sleep(0.5)
+        return False
+
+    def send_resume(self, conv: dict[str, Any], resume_path: str | Path) -> bool:
+        """发送附件简历：点「发送简历」→ 上传文件 →（可选）确认发送 → 校验气泡/卡片出现。
+
+        任何一步失败抛 ChatError（带 stage/code），由 Concierge 降级为人工接管；
+        发送后若未确认到简历卡片或新气泡，同样视为失败，绝不谎报成功。
         """
         path = Path(resume_path)
         if not path.exists():
-            raise ChatError(f"简历文件不存在: {path}")
+            raise ChatError(f"简历文件不存在: {path}", stage="validate", code="file_missing")
 
         tab = self._ensure_chat_tab()
         chat_sel = self._chat_scope()
         self._open_conversation(conv)
+        self._wait_conversation_ready(tab, timeout=10)
+        before_count = self._count_outbound(tab)
 
         btn = self.driver.find(tab, chat_sel.get("resume_button", []), timeout=5)
         if not btn:
-            raise ChatError("未找到「发送简历」按钮（选择器失效或该会话不支持）")
+            raise ChatError(
+                "未找到「发送简历」按钮（选择器失效或该会话不支持）",
+                stage="find_resume_button",
+                code="button_missing",
+            )
         self.driver.click(btn)
         self.driver.pause(1.5, 3.0)
         self.driver.check_captcha(tab)
 
         file_input = self.driver.find(tab, chat_sel.get("resume_file_input", []), timeout=8)
         if not file_input:
-            raise ChatError("未找到文件上传控件（简历弹窗未打开或选择器失效）")
+            raise ChatError(
+                "未找到文件上传控件（简历弹窗未打开或选择器失效）",
+                stage="find_file_input",
+                code="input_missing",
+            )
         file_input.input(str(path.resolve()))
         self.driver.pause(2.0, 4.0)
 
@@ -733,7 +787,15 @@ class PlatformAdapter:
             self.driver.click(confirm)
             self.driver.pause(1.5, 3.0)
         self.driver.check_captcha(tab)
-        logger.success(f"已向 {conv.get('company_name') or conv.get('hr_name')} 发送附件简历")
+
+        if not self._wait_resume_sent(tab, before_count, timeout=8):
+            raise ChatError(
+                "发送简历后未确认到简历卡片或新气泡（可能未发出）",
+                stage="verify_resume",
+                code="resume_not_confirmed",
+                detail=f"outbound_before={before_count}",
+            )
+        logger.success(f"已向 {conv.get('company_name') or conv.get('hr_name')} 发送附件简历（已确认气泡）")
         return True
 
     def close_extra_tabs(self) -> None:
@@ -752,15 +814,20 @@ class PlatformAdapter:
     # 巡航主流程
     # ------------------------------------------------------------------
     def scan(self, keywords: list[str], limit: int = 10) -> list[dict[str, Any]]:
-        """按关键词巡航，抓够 limit 条新岗位即停（status=scanned）。"""
+        """按关键词巡航，抓够 limit 条新岗位即停（status=scanned）。
+
+        多城市时按关键词轮换城市码，避免单城市高频访问；城市数量受 guardian.max_cities 限制。
+        """
         saved: list[dict[str, Any]] = []
         seen_in_run: set[str] = set()
+        cities = self._cities()
 
-        for keyword in keywords:
+        for index, keyword in enumerate(keywords):
             if len(saved) >= limit:
                 break
-            logger.info(f"=== 搜索关键词：{keyword} ===")
-            self.search(keyword)
+            city = cities[index % len(cities)] if cities else None
+            logger.info(f"=== 搜索关键词：{keyword} | 城市：{city or '默认'} ===")
+            self.search(keyword, city=city)
             cards = self.collect_cards(max_cards=max(limit - len(saved), 1))
 
             for job in cards:

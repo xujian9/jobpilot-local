@@ -144,6 +144,9 @@ def api_state(db: Database = Depends(get_db)) -> dict[str, Any]:
     profile_row = db.get_profile()
     stats = db.ensure_today()
     guardian_cfg = settings.get("guardian", {})
+    from core.guardian import Guardian
+
+    guardian = Guardian(settings, db)
 
     profile = None
     if profile_row:
@@ -168,6 +171,14 @@ def api_state(db: Database = Depends(get_db)) -> dict[str, Any]:
         "quota": {
             "used": int(stats["applied_count"]),
             "limit": int(guardian_cfg.get("daily_apply_quota", 30)),
+        },
+        "guardian": {
+            "rounds_today": guardian.rounds_today(),
+            "rounds_per_day": guardian.rounds_per_day,
+            "frozen_today": guardian.frozen_today(),
+            "cooldown_minutes": int(guardian.cooldown_remaining().total_seconds() // 60),
+            "max_cities": guardian.max_cities,
+            "freeze_after_captcha": guardian.freeze_after_captcha,
         },
         "job_counts": {status: db.count_jobs(status) for status in JOB_STATUSES},
         "job_total": db.count_jobs(),

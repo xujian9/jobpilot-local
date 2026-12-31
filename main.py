@@ -190,6 +190,7 @@ def cmd_match(args: argparse.Namespace) -> int:
 def cmd_scan(args: argparse.Namespace, then_match: bool = False) -> int:
     from browser.platform_adapter import PlatformAdapter
     from browser.driver import BrowserDriver, CaptchaDetectedError
+    from core.guardian import Guardian
     from storage.db import Database
 
     settings = load_settings()
@@ -199,6 +200,11 @@ def cmd_scan(args: argparse.Namespace, then_match: bool = False) -> int:
     if not profile_row:
         logger.error("尚未初始化画像，请先执行：python main.py --init --resume <pdf> --role <职业>")
         return 1
+
+    guardian = Guardian(settings, db)
+    if guardian.frozen_today():
+        logger.error("今日已因验证码冻结，不再巡航（验证码是封号前兆，请明天再试）")
+        return 3
 
     keywords = args.keywords or profile_row["keywords"]
     if not keywords:
@@ -227,6 +233,7 @@ def cmd_scan(args: argparse.Namespace, then_match: bool = False) -> int:
         db.set_state("idle")
     except CaptchaDetectedError as exc:
         db.set_state("captcha_paused")
+        guardian.captcha_freeze()
         logger.error(f"⚠️ 命中风控/验证码，任务已熔断：{exc}")
         logger.error("请在浏览器中手动完成验证后重新执行命令；频繁重试会加速封号")
         return 2
@@ -280,6 +287,21 @@ def cmd_auto(args: argparse.Namespace, resume: bool = False) -> int:
     notifier = Notifier(settings)
     logger.info(guardian.status_line())
 
+    # 频率护栏：真实投递模式下检查轮次/冷却/验证码冻结（dry_run 演习不受限）
+    if not dry_run:
+        if resume:
+            if guardian.frozen_today():
+                logger.error(
+                    "今日已因验证码冻结，不能继续运行（验证码是封号前兆，请明天再试；"
+                    "如已确认账号安全可关闭 guardian.freeze_after_captcha）"
+                )
+                return 3
+        else:
+            block = guardian.round_block_reason()
+            if block:
+                logger.error(f"频率护栏拦截：{block}")
+                return 3
+
     driver = BrowserDriver(settings)
     adapter = PlatformAdapter(driver, db)
     workflow = PilotWorkflow(
@@ -305,6 +327,8 @@ def cmd_auto(args: argparse.Namespace, resume: bool = False) -> int:
                 if not keywords:
                     logger.error("没有可用搜索词，请重新 --init 或用 --keywords 指定")
                     return 1
+                if not dry_run:
+                    guardian.start_round()
                 initial = {
                     "keywords": keywords,
                     "limit": args.limit,
@@ -317,6 +341,7 @@ def cmd_auto(args: argparse.Namespace, resume: bool = False) -> int:
                 result = workflow.run(thread_id, initial=initial)
     except CaptchaDetectedError as exc:
         db.set_state("captcha_paused")
+        guardian.captcha_freeze()
         logger.error(f"⚠️ 命中风控/验证码：{exc}（请手动验证后 --continue）")
         return 2
     except KeyboardInterrupt:
@@ -415,6 +440,9 @@ def cmd_inbox(args: argparse.Namespace) -> int:
         logger.warning("⚠️ 真实托管模式：将自动回复 HR 并发送附件简历")
 
     guardian = Guardian(settings, db)
+    if guardian.frozen_today():
+        logger.error("今日已因验证码冻结，不再处理收件箱（请明天再试）")
+        return 3
     driver = BrowserDriver(settings)
     adapter = PlatformAdapter(driver, db)
     concierge = Concierge(
@@ -446,6 +474,7 @@ def cmd_inbox(args: argparse.Namespace) -> int:
             adapter.close_extra_tabs()
     except CaptchaDetectedError as exc:
         db.set_state("captcha_paused")
+        guardian.captcha_freeze()
         logger.error(f"⚠️ 命中风控/验证码，任务已熔断：{exc}")
         return 2
     except KeyboardInterrupt:
@@ -494,9 +523,12 @@ def cmd_web(args: argparse.Namespace) -> int:
 # --status
 # ----------------------------------------------------------------------
 def cmd_status(_: argparse.Namespace) -> int:
+    from core.guardian import Guardian
     from storage.db import Database
 
-    db = Database(resolve(load_settings()["storage"]["db_path"]))
+    settings = load_settings()
+    db = Database(resolve(settings["storage"]["db_path"]))
+    guardian = Guardian(settings, db)
     profile_row = db.get_profile()
     print("=== 画像 ===")
     if not profile_row:
@@ -518,6 +550,12 @@ def cmd_status(_: argparse.Namespace) -> int:
     print(
         f"浏览 {stats['scanned_count']} | 投递 {stats['applied_count']} | "
         f"回复 {stats['replied_count']} | 状态 {stats['state']}"
+    )
+    cap = guardian.rounds_per_day if guardian.rounds_per_day > 0 else "∞"
+    cooldown = int(guardian.cooldown_remaining().total_seconds() // 60)
+    print(
+        f"轮次 {guardian.rounds_today()}/{cap} | 轮间冷却剩余 {cooldown} 分钟 | "
+        f"验证码冻结 {'是' if guardian.frozen_today() else '否'}"
     )
 
     failures = db.list_apply_failures(limit=5)

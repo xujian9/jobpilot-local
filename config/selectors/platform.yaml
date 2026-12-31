@@ -264,6 +264,12 @@ chat:
     - "css:.btn-confirm"
     - "css:[class*='confirm-send']"
     - "css:.dialog-btn-primary"
+  # 发送简历后用于确认「已发出」的标记（会话气泡里出现简历卡片/文件名）
+  resume_sent_marker:
+    - "css:.message-item [class*='resume']"
+    - "css:.message-item [class*='file-card']"
+    - "css:.message-item .file-name"
+    - "css:.message-item [class*='file-name']"
   # 系统提示类消息（不作为 HR 提问处理）
   system_markers:
     - "已读"

@@ -48,7 +48,10 @@ CREATE TABLE IF NOT EXISTS daily_stats (
     scanned_count INTEGER NOT NULL DEFAULT 0,
     applied_count INTEGER NOT NULL DEFAULT 0,
     replied_count INTEGER NOT NULL DEFAULT 0,
-    state         TEXT NOT NULL DEFAULT 'idle'
+    state         TEXT NOT NULL DEFAULT 'idle',
+    round_count   INTEGER NOT NULL DEFAULT 0,  -- 今日已启动的真实投递轮次
+    last_round_at DATETIME,                    -- 最近一轮启动时间（轮间冷却用）
+    captcha_hit_at DATETIME                    -- 今日命中验证码时间（命中即当日冻结）
 );
 
 -- Phase 4：HR 会话消息（Concierge 落库 + Web 面板展示待人工接管）
@@ -139,6 +142,15 @@ class Database:
         ):
             if col not in cols:
                 self._conn.execute(f"ALTER TABLE applied_jobs ADD COLUMN {col} {ddl}")
+        # 轻量迁移：频率护栏字段（每日轮次 / 轮间冷却 / 验证码当日冻结）
+        daily_cols = {row[1] for row in self._conn.execute("PRAGMA table_info(daily_stats)")}
+        for col, ddl in (
+            ("round_count", "INTEGER NOT NULL DEFAULT 0"),
+            ("last_round_at", "DATETIME"),
+            ("captcha_hit_at", "DATETIME"),
+        ):
+            if col not in daily_cols:
+                self._conn.execute(f"ALTER TABLE daily_stats ADD COLUMN {col} {ddl}")
         self._conn.commit()
 
     def close(self) -> None:
@@ -504,3 +516,24 @@ class Database:
             cur.execute(
                 "UPDATE daily_stats SET state = ? WHERE date = ?", (state, today_str())
             )
+
+    def start_round(self) -> dict[str, Any]:
+        """记录新一轮启动：轮次 +1 并刷新最近启动时间（轮间冷却从此刻算起）。"""
+        self.ensure_today()
+        with self._tx() as cur:
+            cur.execute(
+                "UPDATE daily_stats SET round_count = round_count + 1, last_round_at = ? "
+                "WHERE date = ?",
+                (now_str(), today_str()),
+            )
+        return self.ensure_today()
+
+    def mark_captcha_hit(self) -> dict[str, Any]:
+        """记录今日命中验证码（用于当日冻结，避免频繁重试加速封号）。"""
+        self.ensure_today()
+        with self._tx() as cur:
+            cur.execute(
+                "UPDATE daily_stats SET captcha_hit_at = ? WHERE date = ?",
+                (now_str(), today_str()),
+            )
+        return self.ensure_today()
