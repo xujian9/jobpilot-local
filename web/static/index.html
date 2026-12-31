@@ -448,6 +448,7 @@ tr.detail-row td{padding:0 12px 14px;background:var(--surface-2)}
         <button id="btnAuto" class="btn" type="button"><span id="btnAutoLabel">开始巡航投递</span></button>
         <button id="btnInbox" class="btn ghost" type="button">处理收件箱</button>
         <button id="btnLoop" class="btn ghost" type="button">持续托管收件箱</button>
+        <button id="btnFollowup" class="btn ghost" type="button">自动跟进</button>
         <button id="btnStop" class="btn danger" type="button" disabled>停止</button>
       </div>
       <div id="runnerStrip" class="runner-strip">
@@ -562,7 +563,7 @@ const FUNNEL = [
   ['skipped', '已淘汰', '--st-skipped'],
 ];
 const STATE_LABELS = { idle: '空闲', running: '运行中', awaiting_review: '待验收', captcha_paused: '验证码挂起', captcha_frozen: '验证码冻结', quota_reached: '配额已满' };
-const MODE_LABELS = { auto: '巡航投递', inbox: '处理收件箱', inbox_loop: '持续托管收件箱' };
+const MODE_LABELS = { auto: '巡航投递', inbox: '处理收件箱', inbox_loop: '持续托管收件箱', followup: '自动跟进' };
 const ESCALATE_LABELS = { interview: '面试邀请', salary: '薪资沟通', tech_deep: '技术深问', contact: '联系方式', other: '其他' };
 
 const ICON = {
@@ -807,7 +808,7 @@ function renderOverview(s){
 function renderControl(s){
   const r = s.runner || {};
   const running = !!r.running;
-  ['btnAuto', 'btnInbox', 'btnLoop'].forEach(id => { $(id).disabled = running; });
+  ['btnAuto', 'btnInbox', 'btnLoop', 'btnFollowup'].forEach(id => { $(id).disabled = running; });
   $('btnStop').disabled = !running;
 
   $('btnAuto').className = 'btn' + (s.dry_run ? '' : ' danger');
@@ -1103,6 +1104,7 @@ async function start(mode){
 $('btnAuto').onclick = () => start('auto');
 $('btnInbox').onclick = () => start('inbox');
 $('btnLoop').onclick = () => start('inbox_loop');
+$('btnFollowup').onclick = () => start('followup');
 $('btnStop').onclick = async () => {
   try{
     await api('/api/stop', { method: 'POST' });

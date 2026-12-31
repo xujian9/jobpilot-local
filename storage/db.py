@@ -139,6 +139,8 @@ class Database:
             ("fail_code", "TEXT"),
             ("fail_detail", "TEXT"),
             ("fail_count", "INTEGER NOT NULL DEFAULT 0"),
+            ("applied_at", "DATETIME"),
+            ("followed_up_at", "DATETIME"),
         ):
             if col not in cols:
                 self._conn.execute(f"ALTER TABLE applied_jobs ADD COLUMN {col} {ddl}")
@@ -242,15 +244,17 @@ class Database:
             "match_reason": job.get("match_reason"),
             "greeting_sent": job.get("greeting_sent"),
             "status": job.get("status", "scanned"),
+            "applied_at": job.get("applied_at")
+            or (now_str() if job.get("status") == "applied" else None),
         }
         with self._tx() as cur:
             cur.execute(
                 """
                 INSERT INTO applied_jobs
                     (job_id, detail_url, company_name, job_title, salary_range, hr_active_status,
-                     jd_text, match_score, match_reason, greeting_sent, status, created_at)
+                     jd_text, match_score, match_reason, greeting_sent, status, applied_at, created_at)
                 VALUES (:job_id, :detail_url, :company_name, :job_title, :salary_range, :hr_active_status,
-                        :jd_text, :match_score, :match_reason, :greeting_sent, :status, :created_at)
+                        :jd_text, :match_score, :match_reason, :greeting_sent, :status, :applied_at, :created_at)
                 ON CONFLICT(job_id) DO UPDATE SET
                     detail_url       = COALESCE(excluded.detail_url, applied_jobs.detail_url),
                     company_name     = COALESCE(excluded.company_name, applied_jobs.company_name),
@@ -261,6 +265,7 @@ class Database:
                     match_score      = COALESCE(excluded.match_score, applied_jobs.match_score),
                     match_reason     = COALESCE(excluded.match_reason, applied_jobs.match_reason),
                     greeting_sent    = COALESCE(excluded.greeting_sent, applied_jobs.greeting_sent),
+                    applied_at       = COALESCE(applied_jobs.applied_at, excluded.applied_at),
                     status           = excluded.status
                 """,
                 {**payload, "created_at": now_str()},
@@ -273,11 +278,14 @@ class Database:
         allowed = {
             "detail_url", "company_name", "job_title", "salary_range", "hr_active_status",
             "jd_text", "match_score", "match_reason", "greeting_sent", "status",
-            "fail_stage", "fail_code", "fail_detail",
+            "fail_stage", "fail_code", "fail_detail", "applied_at", "followed_up_at",
         }
         bad = set(fields) - allowed
         if bad:
             raise ValueError(f"不允许的字段: {bad}")
+        # 投递成功时自动记录投递时间（自动跟进的计时起点）
+        if fields.get("status") == "applied" and "applied_at" not in fields:
+            fields["applied_at"] = now_str()
         assignments = ", ".join(f"{k} = ?" for k in fields)
         with self._tx() as cur:
             cur.execute(
@@ -334,6 +342,49 @@ class Database:
             "interview": count("SELECT COUNT(*) FROM applied_jobs WHERE status = 'interview'"),
             "rejected": count("SELECT COUNT(*) FROM applied_jobs WHERE status = 'rejected'"),
         }
+
+    # ------------------------------------------------------------------
+    # 自动跟进
+    # ------------------------------------------------------------------
+    def list_followup_candidates(
+        self, after_days: int = 2, max_days: int = 7, limit: int = 20
+    ) -> list[dict[str, Any]]:
+        """投递后 N 天仍无 HR 回复、且未跟进过的岗位（status=applied 且无 inbound 消息）。"""
+        now = datetime.now()
+        cutoff = (now - timedelta(days=after_days)).strftime("%Y-%m-%d %H:%M:%S")
+        floor = (
+            (now - timedelta(days=max_days)).strftime("%Y-%m-%d %H:%M:%S")
+            if max_days and max_days > 0
+            else None
+        )
+        sql = (
+            "SELECT * FROM applied_jobs WHERE status = 'applied' AND followed_up_at IS NULL "
+            "AND COALESCE(applied_at, created_at) <= ?"
+        )
+        params: list[Any] = [cutoff]
+        if floor:
+            sql += " AND COALESCE(applied_at, created_at) >= ?"
+            params.append(floor)
+        sql += " ORDER BY COALESCE(applied_at, created_at) ASC LIMIT ?"
+        params.append(limit)
+        rows = self._rows(self._conn.execute(sql, params).fetchall())
+        return [row for row in rows if not self._followup_blocked(row)]
+
+    def _followup_blocked(self, job: dict[str, Any]) -> bool:
+        """HR 已有来消息（含待接管）时不自动跟进，避免打扰。"""
+        row = self._conn.execute(
+            "SELECT 1 FROM hr_messages WHERE direction = 'inbound' "
+            "AND (job_id = ? OR (company_name = ? AND company_name <> '')) LIMIT 1",
+            (job.get("job_id") or "", job.get("company_name") or ""),
+        ).fetchone()
+        return row is not None
+
+    def mark_followed_up(self, job_id: str) -> None:
+        with self._tx() as cur:
+            cur.execute(
+                "UPDATE applied_jobs SET followed_up_at = ? WHERE job_id = ?",
+                (now_str(), job_id),
+            )
 
     def company_contacted_within(self, company_name: str, days: int = 30) -> bool:
         """同公司 N 天内是否已投过（防重复打扰）。"""

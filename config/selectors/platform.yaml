@@ -110,8 +110,12 @@ list:
   empty:
     - "css:.job-empty"
     - "css:[class*='empty']"
-  # 翻页（可选）
+  # 翻页（可选）：优先明确「下一页」控件，最后才用页码条最后一个
   next_page:
+    - "css:a[ka='page-next']"
+    - "css:.options-pages .next"
+    - "css:.options-pages a[class*='next']"
+    - "css:[class*='page'] a[class*='next']"
     - "css:.options-pages a:last-child"
     - "css:.job-list-wrapper .options-pages a:last-child"
 

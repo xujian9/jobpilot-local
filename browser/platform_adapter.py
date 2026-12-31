@@ -813,52 +813,158 @@ class PlatformAdapter:
     # ------------------------------------------------------------------
     # 巡航主流程
     # ------------------------------------------------------------------
+    def _page_signature(self, tab) -> str:
+        """当前结果页特征（首张卡片链接 + 卡片数），用于判断翻页是否生效。"""
+        try:
+            return str(
+                tab.run_js(
+                    "return (function(){"
+                    "var a=document.querySelector('.job-card-wrap a.job-name, .job-card-wrap a[href*=\"job_detail\"]');"
+                    "var n=document.querySelectorAll('.job-card-wrap').length;"
+                    "return (a?(a.getAttribute('href')||''):'')+'|'+n;"
+                    "})();"
+                )
+                or ""
+            )
+        except Exception:  # noqa: BLE001
+            return ""
+
+    def _goto_next_page(self) -> bool:
+        """点击「下一页」。找不到可用的下一页、或翻页后列表未变化时返回 False。"""
+        tab = self.driver.tab
+        before = self._page_signature(tab)
+        clicked = False
+
+        # 1) 配置里的候选选择器
+        for sel in self.sel.get("search", {}).get("next_page", []) or []:
+            try:
+                ele = tab.ele(sel, timeout=0.5)
+            except Exception:  # noqa: BLE001
+                ele = None
+            if ele is None:
+                continue
+            try:
+                cls = str(ele.attr("class") or "").lower()
+                disabled = (
+                    "disabled" in cls
+                    or ele.attr("aria-disabled") == "true"
+                    or ele.attr("disabled") is not None
+                )
+            except Exception:  # noqa: BLE001
+                disabled = False
+            if disabled:
+                continue
+            try:
+                self.driver.click(ele)
+                clicked = True
+                break
+            except Exception:  # noqa: BLE001
+                continue
+
+        # 2) JS 兜底：优先明确 next 类名，再按「下一页」文案查找
+        if not clicked:
+            try:
+                clicked = bool(
+                    tab.run_js(
+                        "return (function(){"
+                        "var cands=[];"
+                        "var q='a[ka=\"page-next\"], .options-pages .next, .options-pages a[class*=\"next\"], [class*=\"page\"] a[class*=\"next\"]';"
+                        "var explicit=document.querySelectorAll(q);"
+                        "for(var i=0;i<explicit.length;i++)cands.push(explicit[i]);"
+                        "var all=document.querySelectorAll('.options-pages a, [class*=\"pagination\"] a, [class*=\"page\"] a');"
+                        "for(var j=0;j<all.length;j++){var t=(all[j].innerText||'').trim(); if(t==='下一页'||t==='下页')cands.push(all[j]);}"
+                        "for(var k=0;k<cands.length;k++){"
+                        "var el=cands[k];var cls=String(el.className||'').toLowerCase();"
+                        "if(cls.indexOf('disabled')>=0||el.getAttribute('aria-disabled')==='true'||el.hasAttribute('disabled'))continue;"
+                        "el.click();return true;}"
+                        "return false;"
+                        "})();"
+                    )
+                )
+            except Exception:  # noqa: BLE001
+                clicked = False
+        if not clicked:
+            return False
+
+        self.driver.pause(1.5, 3.0)
+        self._settle(tab)
+        self.driver.check_captcha(tab)
+
+        # 等列表刷新（首卡链接或卡片数变化）
+        deadline = time.time() + 8
+        changed = False
+        while time.time() < deadline:
+            if self._page_signature(tab) != before:
+                changed = True
+                break
+            time.sleep(0.4)
+        if not changed:
+            logger.info("翻页后列表未变化，视为没有下一页")
+            return False
+
+        for _ in range(2):
+            self.driver.scroll_by(tab, random.randint(600, 1100))
+            self.driver.pause(0.6, 1.2)
+        return True
+
     def scan(self, keywords: list[str], limit: int = 10) -> list[dict[str, Any]]:
         """按关键词巡航，抓够 limit 条新岗位即停（status=scanned）。
 
         多城市时按关键词轮换城市码，避免单城市高频访问；城市数量受 guardian.max_cities 限制。
+        每个关键词最多翻 scan.max_pages 页（默认 1，翻页失败自动停止，不影响原流程）。
         """
         saved: list[dict[str, Any]] = []
         seen_in_run: set[str] = set()
         cities = self._cities()
+        max_pages = max(1, int(self.scan_cfg.get("max_pages", 1) or 1))
 
         for index, keyword in enumerate(keywords):
             if len(saved) >= limit:
                 break
             city = cities[index % len(cities)] if cities else None
-            logger.info(f"=== 搜索关键词：{keyword} | 城市：{city or '默认'} ===")
+            logger.info(f"=== 搜索关键词：{keyword} | 城市：{city or '默认'} | 最多 {max_pages} 页 ===")
             self.search(keyword, city=city)
-            cards = self.collect_cards(max_cards=max(limit - len(saved), 1))
 
-            for job in cards:
+            for page in range(1, max_pages + 1):
                 if len(saved) >= limit:
                     break
-                job_id = job["job_id"]
-                if job_id in seen_in_run or self.db.job_exists(job_id):
-                    logger.debug(f"跳过已存在岗位 {job_id}")
-                    continue
-                seen_in_run.add(job_id)
+                cards = self.collect_cards(max_cards=max(limit - len(saved), 1))
 
-                try:
-                    job = self.fetch_detail(job)
-                except CaptchaDetectedError:
-                    raise  # 交给上层熔断
-                except Exception as exc:  # noqa: BLE001
-                    logger.warning(f"抓取详情失败 {job_id}: {exc}")
-                    continue
+                for job in cards:
+                    if len(saved) >= limit:
+                        break
+                    job_id = job["job_id"]
+                    if job_id in seen_in_run or self.db.job_exists(job_id):
+                        logger.debug(f"跳过已存在岗位 {job_id}")
+                        continue
+                    seen_in_run.add(job_id)
 
-                job["status"] = "scanned"
-                is_new = self.db.save_job(job)
-                self.db.bump("scanned_count")
-                if is_new:
-                    saved.append(job)
-                    logger.success(
-                        f"[{len(saved)}/{limit}] {job['company_name']} | {job['job_title']} | "
-                        f"{job['salary_range']} | HR:{job.get('hr_active_status') or '未知'} | "
-                        f"JD {len(job.get('jd_text') or '')} 字"
-                    )
-                # 岗位之间留出停顿，避免节奏过于机械
-                self.driver.pause(2.0, 4.5)
+                    try:
+                        job = self.fetch_detail(job)
+                    except CaptchaDetectedError:
+                        raise  # 交给上层熔断
+                    except Exception as exc:  # noqa: BLE001
+                        logger.warning(f"抓取详情失败 {job_id}: {exc}")
+                        continue
+
+                    job["status"] = "scanned"
+                    is_new = self.db.save_job(job)
+                    self.db.bump("scanned_count")
+                    if is_new:
+                        saved.append(job)
+                        logger.success(
+                            f"[{len(saved)}/{limit}] {job['company_name']} | {job['job_title']} | "
+                            f"{job['salary_range']} | HR:{job.get('hr_active_status') or '未知'} | "
+                            f"JD {len(job.get('jd_text') or '')} 字"
+                        )
+                    # 岗位之间留出停顿，避免节奏过于机械
+                    self.driver.pause(2.0, 4.5)
+
+                if len(saved) >= limit or page >= max_pages:
+                    break
+                if not self._goto_next_page():
+                    logger.info(f"关键词「{keyword}」第 {page} 页后没有更多结果")
+                    break
 
             # 关键词之间稍作休整
             if len(saved) < limit:

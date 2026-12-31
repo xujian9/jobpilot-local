@@ -69,6 +69,7 @@ class Runner:
         "auto": ["--auto"],
         "inbox": ["--inbox"],
         "inbox_loop": ["--inbox", "--loop"],
+        "followup": ["--followup"],
     }
 
     def __init__(self) -> None:

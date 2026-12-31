@@ -376,6 +376,84 @@ def cmd_auto(args: argparse.Namespace, resume: bool = False) -> int:
 
 
 # ----------------------------------------------------------------------
+# --followup（自动跟进：投递后长期无回复的 HR）
+# ----------------------------------------------------------------------
+def cmd_followup(args: argparse.Namespace) -> int:
+    from browser.platform_adapter import PlatformAdapter
+    from browser.driver import BrowserDriver, CaptchaDetectedError
+    from core.concierge import Concierge
+    from core.guardian import Guardian
+    from storage.db import Database
+    from utils.notifier import Notifier
+
+    settings = load_settings()
+    db = Database(resolve(settings["storage"]["db_path"]))
+    profile_row = db.get_profile()
+    if not profile_row:
+        logger.error("尚未初始化画像，请先执行：python main.py --init --resume <pdf> --role <职业>")
+        return 1
+
+    guardian = Guardian(settings, db)
+    if guardian.frozen_today():
+        logger.error("今日已因验证码冻结，不再发送跟进（请明天再试）")
+        return 3
+
+    dry_run = bool(settings.get("dry_run", True))
+    if dry_run:
+        logger.info("dry_run 演习模式：只筛选跟进对象并生成跟进内容，不发送任何消息")
+    else:
+        logger.warning("⚠️ 真实跟进模式：将向长期未回复的 HR 发送一条跟进消息")
+
+    driver = BrowserDriver(settings)
+    adapter = PlatformAdapter(driver, db)
+    concierge = Concierge(
+        settings,
+        db,
+        None,
+        adapter,
+        Notifier(settings),
+        profile_row["profile"],
+        resume_text=profile_row.get("raw_resume") or "",
+    )
+
+    records: list[dict[str, Any]] = []
+    db.set_state("running")
+    try:
+        with driver:
+            if not adapter.ensure_login(wait_seconds=args.login_wait):
+                db.set_state("idle")
+                return 1
+            records = concierge.run_followups(limit=args.limit)
+            adapter.close_extra_tabs()
+    except CaptchaDetectedError as exc:
+        db.set_state("captcha_paused")
+        guardian.captcha_freeze()
+        logger.error(f"⚠️ 命中风控/验证码，任务已熔断：{exc}")
+        return 2
+    except KeyboardInterrupt:
+        db.set_state("idle")
+        logger.warning("用户中断，任务已安全停止")
+        return 130
+    except Exception as exc:  # noqa: BLE001
+        db.set_state("idle")
+        logger.exception(f"自动跟进异常终止: {exc}")
+        return 1
+
+    db.set_state("idle")
+    print("\n" + "=" * 78)
+    if not records:
+        print("（没有需要跟进的岗位，或未找到对应会话）")
+    for idx, rec in enumerate(records, 1):
+        print(f"\n[{idx}/{len(records)}] {rec.get('company_name') or '-'} | {rec.get('job_title') or '-'}")
+        print(f"  动作 : {ACTION_LABELS.get(rec['action'], rec['action'])}")
+        print(f"  内容 : {rec.get('content')}")
+        if rec.get("reason"):
+            print(f"  说明 : {rec['reason']}")
+    print("=" * 78)
+    return 0
+
+
+# ----------------------------------------------------------------------
 # --inbox（Phase 4：消息托管 Concierge）
 # ----------------------------------------------------------------------
 INTENT_LABELS = {
@@ -390,6 +468,9 @@ ACTION_LABELS = {
     "resume_sent": "已发送附件简历",
     "escalated": "待人工接管",
     "marked_rejected": "已标记拒绝（不回复）",
+    "followup_dry_run": "演习（未发送跟进）",
+    "followup_sent": "已发送跟进",
+    "followup_failed": "跟进发送失败",
 }
 
 
@@ -597,6 +678,7 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument("--inbox", action="store_true", help="处理未读 HR 消息（分类 / 自动回复 / 发简历 / 升级人工）")
     parser.add_argument("--loop", action="store_true", help="配合 --inbox：按间隔持续轮询未读消息")
+    parser.add_argument("--followup", action="store_true", help="自动跟进：给投递后长期无回复的 HR 发一条跟进（同岗位仅一次）")
     parser.add_argument("--web", action="store_true", help="启动本地面板（上传简历 / 一键启停 / 战报 / 待接管消息）")
     parser.add_argument("--host", type=str, help="面板监听地址（默认取配置 web.host）")
     parser.add_argument("--port", type=int, help="面板端口（默认取配置 web.port）")
@@ -627,6 +709,8 @@ def main() -> int:
         return cmd_web(args)
     if args.inbox:
         return cmd_inbox(args)
+    if args.followup:
+        return cmd_followup(args)
     if args.auto:
         return cmd_auto(args)
     if args.continue_run:

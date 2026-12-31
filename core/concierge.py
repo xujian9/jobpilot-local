@@ -594,6 +594,122 @@ class Concierge:
     # ------------------------------------------------------------------
     # 主流程
     # ------------------------------------------------------------------
+    # ------------------------------------------------------------------
+    # 自动跟进（投递后长期无回复的 HR，同岗位仅一次）
+    # ------------------------------------------------------------------
+    @staticmethod
+    def _norm_company(name: Any) -> str:
+        return re.sub(r"\s+", "", str(name or "")).lower()
+
+    def _match_conversation(
+        self, job: dict[str, Any], conversations: list[dict[str, Any]]
+    ) -> dict[str, Any] | None:
+        """按 job_id 或公司名把岗位匹配到聊天会话。"""
+        job_id = str(job.get("job_id") or "")
+        if job_id:
+            for conv in conversations:
+                if str(conv.get("job_id") or "") == job_id:
+                    return conv
+        company = self._norm_company(job.get("company_name"))
+        if not company:
+            return None
+        for conv in conversations:
+            if self._norm_company(conv.get("company_name")) == company:
+                return conv
+        for conv in conversations:
+            other = self._norm_company(conv.get("company_name"))
+            if other and (company in other or other in company):
+                return conv
+        return None
+
+    def run_followups(self, limit: int | None = None) -> list[dict[str, Any]]:
+        """给投递后 N 天仍无回复的岗位发一条跟进（dry_run 下只记录不发送）。"""
+        cfg = self.settings.get("followup", {}) or {}
+        if not cfg.get("enabled", True):
+            logger.info("自动跟进已关闭（followup.enabled=false）")
+            return []
+        after_days = int(cfg.get("after_days", 2))
+        max_days = int(cfg.get("max_days", 7))
+        cfg_limit = int(cfg.get("limit", 5) or 5)
+        limit = int(min(limit, cfg_limit)) if limit else cfg_limit
+        template = str(cfg.get("message") or "").strip()
+        if not template:
+            logger.warning("followup.message 为空，跳过自动跟进")
+            return []
+
+        candidates = self.db.list_followup_candidates(after_days, max_days, limit)
+        if not candidates:
+            logger.info(f"没有需要跟进的岗位（投递后 {after_days} 天无回复且未跟进）")
+            return []
+
+        self.adapter.open_chat()
+        conversations = self.adapter.list_conversations(only_unread=False, limit=100)
+        records: list[dict[str, Any]] = []
+        for job in candidates:
+            conv = self._match_conversation(job, conversations)
+            if not conv:
+                logger.info(
+                    f"未找到岗位对应会话，跳过跟进：{job.get('company_name') or '-'} | {job.get('job_title') or '-'}"
+                )
+                continue
+
+            message = (
+                template.replace("{job_title}", str(job.get("job_title") or "该"))
+                .replace("{company_name}", str(job.get("company_name") or ""))
+                .strip()
+            )
+            message, _removed = sanitize_outbound(message, self.cfg.get("outbound_contact_words"))
+            violations = verify_answer(message, self.profile, self.cfg, self.resume_text)
+            if violations:
+                logger.warning(
+                    f"跟进话术未通过校验，跳过 {job.get('company_name') or '-'}：{violations}"
+                )
+                continue
+
+            record: dict[str, Any] = {
+                "conversation_id": conv.get("conversation_id"),
+                "job_id": job.get("job_id"),
+                "company_name": job.get("company_name"),
+                "hr_name": conv.get("hr_name"),
+                "job_title": job.get("job_title"),
+                "direction": "outbound",
+                "content": message,
+                "intent": "followup",
+                "action": "followup_dry_run" if self.dry_run else "followup_sent",
+                "needs_human": False,
+                "reason": f"投递后 {after_days} 天无回复，自动跟进（同岗位仅一次）",
+            }
+            if self.dry_run:
+                logger.info(f"[dry_run] 不发送跟进：{job.get('company_name') or '-'} | {message}")
+                records.append(record)
+                continue
+
+            try:
+                self.adapter.send_message(conv, message)
+            except Exception as exc:  # noqa: BLE001
+                if type(exc).__name__ == "CaptchaDetectedError":
+                    raise
+                logger.warning(f"跟进发送失败 {job.get('company_name') or '-'}: {exc}")
+                record["action"] = "followup_failed"
+                record["reason"] = f"发送失败：{exc}"
+                records.append(record)
+                continue
+
+            self.db.mark_followed_up(job.get("job_id"))
+            record["msg_key"] = message_key(
+                str(conv.get("conversation_id") or ""), "outbound", message
+            )
+            self.db.save_message(record)
+            logger.success(f"已跟进：{job.get('company_name') or '-'} | {job.get('job_title') or '-'}")
+            records.append(record)
+            try:
+                self.adapter.driver.pause(2.0, 4.5)
+            except Exception:  # noqa: BLE001
+                pass
+
+        logger.info(f"自动跟进完成：候选 {len(candidates)} 个 | 已处理 {len(records)} 条")
+        return records
+
     def run_once(self, max_conversations: int | None = None) -> list[dict[str, Any]]:
         """处理一轮未读消息，返回处理记录列表。"""
         limit = int(max_conversations or self.cfg.get("max_conversations", 10))

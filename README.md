@@ -14,6 +14,7 @@
 - **匹配打分与话术生成（Phase 2）**：LLM 按画像给岗位打分并给出理由；通过后生成 60~90 字打招呼语，带**质检 + 重写**（字数硬约束、禁用 AI 模板腔词、必须引用简历中的具体项目/数据）。
 - **风控与作息（Phase 3）**：`guardian.py` 限制工作时间窗口、每日投递配额、每日轮次与轮间冷却、城市数量上限、连续操作后强制休眠；**命中验证码立即熔断并冻结当日运行**（验证码是封号前兆），可 `--continue` 从 LangGraph checkpoint 恢复。
 - **消息托管（Phase 4）**：轮询未读会话，意图分类——纯打招呼零 Token 固定回复、标准问答库（到岗时间/学历/工作年限/所在城市/专业）零 Token 直答、索要简历自动发附件（发送后校验简历卡片/气泡出现）、涉及面试/薪资/联系方式等敏感话题升级人工接管、HR 明确拒绝自动标记 `rejected` 且不回复不打扰；越权承诺词一律拦截；**自动回复出现手机号/邮箱/微信号时自动删句**，不主动交换联系方式。
+- **自动跟进**：`--followup` 对投递后 2~7 天仍无回复、且未跟进过的岗位发一条礼貌跟进（同岗位仅一次；HR 已有来消息或待接管时跳过；受 `dry_run` 与验证码冻结约束）。
 - **本地面板（Phase 4）**：FastAPI + 单页控制台（`127.0.0.1:8765`，前端在 `web/static/index.html`），支持明暗主题、拖拽上传简历、一键启停、阶段漏斗与岗位状态分布、岗位筛选展开、待接管消息处理、失败诊断与实时日志。
 
 ## 架构
@@ -106,6 +107,7 @@ python main.py --continue        # 验证码挂起后恢复
 # 6. 消息托管 & 本地面板
 python main.py --inbox --limit 10
 python main.py --inbox --loop
+python main.py --followup        # 自动跟进长期未回复的 HR
 python main.py --web             # http://127.0.0.1:8765
 python main.py --status
 ```
@@ -128,6 +130,7 @@ python main.py --status
 | `llm.*` | OpenAI 兼容接口（DeepSeek、Qwen、Moonshot、Gemini 等均可） |
 | `scan.city_code` | 站点城市码（如 `101210100` 杭州、`101010100` 北京） |
 | `scan.city_codes` | 可选的多城市轮换列表（留空只用 `city_code`，数量受 `guardian.max_cities` 限制） |
+| `scan.max_pages` | 每个关键词最多翻几页（默认 1；翻页失败会自动停止，不影响原流程） |
 | `scan.blacklist_keywords` | 命中即淘汰的公司/JD 关键词（支持否定词，如「非外包」不误杀） |
 | `match.pass_score` | 放行分数线（默认 70） |
 | `match.greeting_length` | 打招呼语字数区间（默认 60~90） |
@@ -135,6 +138,7 @@ python main.py --status
 | `guardian.*` | 工作时段、每日配额、每日轮次与轮间冷却、城市上限、验证码当日冻结、强制休眠 |
 | `workflow.require_first_apply_review` | 首次真实投递后是否暂停等待人工验收（默认 `true`） |
 | `concierge.*` | 自动回复字数、升级人工关键词、越权承诺词、联系方式关键词、回复脱敏词表、标准问答库 `qa_library`、拒绝关键词 `reject_keywords` |
+| `followup.*` | 自动跟进：开关、投递后等待天数 `after_days`、最长天数 `max_days`、单次上限、跟进话术模板 |
 | `web.*` | 面板监听地址与端口（默认仅本机） |
 
 ## 数据与隐私
@@ -145,7 +149,7 @@ python main.py --status
 ## 已知限制
 
 - 招聘平台页面结构与反爬策略会不定期变化，`config/selectors/platform.yaml` 与 `browser/platform_adapter.py` 中的清洗逻辑需随页面更新维护。
-- 当前每个关键词只解析搜索结果第一页的卡片，候选岗位容易枯竭，`scan.max_pages` 尚未实际生效。
+- 翻页已接入（`scan.max_pages`，默认 1），但翻页选择器尚未在登录态下实测；如翻页失败会自动回退为只抓第一页。
 - 「发送附件简历」已加入发送后气泡/卡片确认（未确认即降级人工接管），但上传控件与简历卡片选择器尚未在真实会话里全链路实测，首次使用请盯一下。
 - 未读角标选择器仅在无未读会话的场景下验证过，首次遇到 HR 主动回复时建议核对面板/日志。
 - 当前项目没有自动化测试目录，关键逻辑靠运行验证；欢迎补充单元测试（见 `ROADMAP.md`）。
