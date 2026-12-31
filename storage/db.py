@@ -306,6 +306,35 @@ class Database:
             row = self._conn.execute("SELECT COUNT(*) AS n FROM applied_jobs").fetchone()
         return int(row["n"])
 
+    def funnel_stats(self) -> dict[str, int]:
+        """阶段漏斗：浏览 → 硬过滤淘汰 → 匹配淘汰 → 通过匹配 → 真实投递 → 回复 → 约面。"""
+
+        def count(sql: str) -> int:
+            return int(self._conn.execute(sql).fetchone()[0])
+
+        return {
+            "total": count("SELECT COUNT(*) FROM applied_jobs"),
+            "hard_filtered": count(
+                "SELECT COUNT(*) FROM applied_jobs WHERE status = 'skipped' AND match_score IS NULL"
+            ),
+            "llm_rejected": count(
+                "SELECT COUNT(*) FROM applied_jobs WHERE status = 'skipped' AND match_score IS NOT NULL"
+            ),
+            "matched": count(
+                "SELECT COUNT(*) FROM applied_jobs WHERE status IN "
+                "('dry_run', 'applied', 'apply_failed', 'replied', 'interview', 'rejected')"
+            ),
+            "applied": count(
+                "SELECT COUNT(*) FROM applied_jobs WHERE status IN "
+                "('applied', 'replied', 'interview', 'rejected')"
+            ),
+            "replied": count(
+                "SELECT COUNT(*) FROM applied_jobs WHERE status IN ('replied', 'interview')"
+            ),
+            "interview": count("SELECT COUNT(*) FROM applied_jobs WHERE status = 'interview'"),
+            "rejected": count("SELECT COUNT(*) FROM applied_jobs WHERE status = 'rejected'"),
+        }
+
     def company_contacted_within(self, company_name: str, days: int = 30) -> bool:
         """同公司 N 天内是否已投过（防重复打扰）。"""
         if not company_name:

@@ -30,7 +30,7 @@
   --topbar: rgba(255,255,255,.86);
   --code-bg:#0b1220; --code-text:#dbe4f0;
   --st-applied:#16a34a; --st-dry:#6366f1; --st-failed:#ef4444; --st-scanned:#0ea5e9;
-  --st-replied:#0891b2; --st-interview:#a855f7; --st-skipped:#94a3b8;
+  --st-replied:#0891b2; --st-interview:#a855f7; --st-skipped:#94a3b8; --st-rejected:#e11d48;
 }
 html[data-theme="dark"]{
   color-scheme: dark;
@@ -47,7 +47,7 @@ html[data-theme="dark"]{
   --topbar: rgba(19,25,35,.86);
   --code-bg:#070b12; --code-text:#d6e0ee;
   --st-applied:#4ade80; --st-dry:#818cf8; --st-failed:#f87171; --st-scanned:#38bdf8;
-  --st-replied:#22d3ee; --st-interview:#c084fc; --st-skipped:#64748b;
+  --st-replied:#22d3ee; --st-interview:#c084fc; --st-skipped:#64748b; --st-rejected:#fb7185;
 }
 *{box-sizing:border-box}
 html{scroll-behavior:smooth}
@@ -180,6 +180,11 @@ html[data-theme="dark"] .i-moon{display:none}
 .funnel-legend{display:flex;flex-wrap:wrap;gap:6px 16px;margin-top:10px;font-size:12px;color:var(--text-2)}
 .funnel-legend span{display:inline-flex;align-items:center;gap:6px}
 .funnel-legend b{font-weight:650;color:var(--text);font-variant-numeric:tabular-nums}
+.funnel-steps{display:grid;grid-template-columns:repeat(auto-fit,minmax(118px,1fr));gap:8px;margin-top:12px}
+.fstep{background:var(--surface-2);border:1px solid var(--border);border-radius:10px;padding:8px 10px}
+.fstep .fk{font-size:11px;color:var(--muted)}
+.fstep .fv{font-size:19px;font-weight:650;margin-top:2px;font-variant-numeric:tabular-nums;line-height:1.2}
+.fstep .fr{font-size:11px;color:var(--muted);margin-top:2px}
 .dotc{width:8px;height:8px;border-radius:50%;display:inline-block;flex:none}
 
 /* ---------- 表单与按钮 ---------- */
@@ -306,6 +311,7 @@ tr.job-row.expanded{background:var(--brand-soft)}
 .pill.replied{--pill-c:var(--st-replied);color:var(--st-replied);border-color:var(--border-strong);background:var(--surface-2)}
 .pill.interview{--pill-c:var(--st-interview);color:var(--st-interview);border-color:var(--border-strong);background:var(--surface-2)}
 .pill.skipped{--pill-c:var(--st-skipped);color:var(--muted);border-color:var(--border);background:var(--surface-2)}
+.pill.rejected{--pill-c:var(--st-rejected);color:var(--st-rejected);border-color:var(--border-strong);background:var(--surface-2)}
 .pill.warn{--pill-c:var(--warn);color:var(--warn);border-color:var(--warn-line);background:var(--warn-bg)}
 .fail-inline{font-size:11px;color:var(--danger);margin-top:3px;font-family:ui-monospace,Consolas,monospace}
 .chev{width:16px;height:16px;color:var(--muted);transition:transform .15s;display:block}
@@ -430,6 +436,7 @@ tr.detail-row td{padding:0 12px 14px;background:var(--surface-2)}
       <div class="funnel-title"><span>岗位状态分布</span><span id="funnelTotal"></span></div>
       <div class="funnel-bar" id="funnelBar"></div>
       <div class="funnel-legend" id="funnelLegend"></div>
+      <div class="funnel-steps" id="funnelSteps"></div>
     </div>
   </section>
 
@@ -536,17 +543,19 @@ const STATUS_META = {
   scanned:      { label: '已抓取',   cls: 'scanned' },
   replied:      { label: '已回复',   cls: 'replied' },
   interview:    { label: '约面',     cls: 'interview' },
+  rejected:     { label: '已拒绝',   cls: 'rejected' },
   skipped:      { label: '已淘汰',   cls: 'skipped' },
 };
-const STATUS_ORDER = ['applied', 'dry_run', 'apply_failed', 'scanned', 'replied', 'interview', 'skipped'];
+const STATUS_ORDER = ['applied', 'dry_run', 'apply_failed', 'scanned', 'replied', 'interview', 'rejected', 'skipped'];
 const ST_VAR = {
   applied: '--st-applied', dry_run: '--st-dry', apply_failed: '--st-failed', scanned: '--st-scanned',
-  replied: '--st-replied', interview: '--st-interview', skipped: '--st-skipped',
+  replied: '--st-replied', interview: '--st-interview', rejected: '--st-rejected', skipped: '--st-skipped',
 };
 const FUNNEL = [
   ['applied', '已投递', '--st-applied'],
   ['interview', '约面', '--st-interview'],
   ['replied', '已回复', '--st-replied'],
+  ['rejected', '已拒绝', '--st-rejected'],
   ['dry_run', '演习通过', '--st-dry'],
   ['apply_failed', '投递失败', '--st-failed'],
   ['scanned', '已抓取', '--st-scanned'],
@@ -554,7 +563,7 @@ const FUNNEL = [
 ];
 const STATE_LABELS = { idle: '空闲', running: '运行中', awaiting_review: '待验收', captcha_paused: '验证码挂起', captcha_frozen: '验证码冻结', quota_reached: '配额已满' };
 const MODE_LABELS = { auto: '巡航投递', inbox: '处理收件箱', inbox_loop: '持续托管收件箱' };
-const ESCALATE_LABELS = { interview: '面试邀请', salary: '薪资沟通', tech_deep: '技术深问', other: '其他' };
+const ESCALATE_LABELS = { interview: '面试邀请', salary: '薪资沟通', tech_deep: '技术深问', contact: '联系方式', other: '其他' };
 
 const ICON = {
   eye: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M2 12s3.6-7 10-7 10 7 10 7-3.6 7-10 7S2 12 2 12Z"/><circle cx="12" cy="12" r="3"/></svg>',
@@ -774,6 +783,24 @@ function renderOverview(s){
     return `<span><i class="dotc" style="background:var(${cssVar})"></i>${esc(label)} <b>${n}</b></span>`;
   }).join('');
   setIfChanged($('funnelLegend'), legend);
+
+  const f = s.funnel || {};
+  const steps = [
+    ['浏览入库', f.total],
+    ['硬过滤淘汰', f.hard_filtered],
+    ['匹配淘汰', f.llm_rejected],
+    ['通过匹配', f.matched],
+    ['真实投递', f.applied],
+    ['HR 回复', f.replied],
+    ['约面', f.interview],
+  ];
+  const base = Number(f.total) || 0;
+  const stepHtml = steps.map(([k, v]) => {
+    const n = Number(v) || 0;
+    const rate = base ? (n / base * 100).toFixed(1) + '%' : '-';
+    return `<div class="fstep"><div class="fk">${esc(k)}</div><div class="fv">${n}</div><div class="fr">占浏览 ${rate}</div></div>`;
+  }).join('');
+  setIfChanged($('funnelSteps'), stepHtml);
 }
 
 // ---------------- 操作台 ----------------

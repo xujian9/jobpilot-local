@@ -382,12 +382,14 @@ INTENT_LABELS = {
     "ask_resume": "索要简历",
     "routine_qa": "常规问答",
     "escalate": "升级人工",
+    "reject": "明确拒绝",
 }
 ACTION_LABELS = {
     "dry_run": "演习（未发送）",
     "auto_replied": "已自动回复",
     "resume_sent": "已发送附件简历",
     "escalated": "待人工接管",
+    "marked_rejected": "已标记拒绝（不回复）",
 }
 
 
@@ -540,7 +542,7 @@ def cmd_status(_: argparse.Namespace) -> int:
 
     print("\n=== 岗位库 ===")
     print(f"总记录数   : {db.count_jobs()}")
-    for status in ("scanned", "skipped", "dry_run", "applied", "apply_failed", "replied", "interview"):
+    for status in ("scanned", "skipped", "dry_run", "applied", "apply_failed", "replied", "interview", "rejected"):
         n = db.count_jobs(status)
         if n:
             print(f"  {status:<10}: {n}")

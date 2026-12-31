@@ -25,7 +25,7 @@ from storage.db import Database
 from utils.config import ROOT_DIR, load_settings, resolve, setup_logging
 
 MAX_UPLOAD_BYTES = 20 * 1024 * 1024
-JOB_STATUSES = ("scanned", "skipped", "dry_run", "applied", "apply_failed", "replied", "interview")
+JOB_STATUSES = ("scanned", "skipped", "dry_run", "applied", "apply_failed", "replied", "interview", "rejected")
 
 app = FastAPI(title="JobPilot-Local", docs_url=None, redoc_url=None)
 
@@ -182,6 +182,7 @@ def api_state(db: Database = Depends(get_db)) -> dict[str, Any]:
         },
         "job_counts": {status: db.count_jobs(status) for status in JOB_STATUSES},
         "job_total": db.count_jobs(),
+        "funnel": db.funnel_stats(),
         "pending": db.list_pending(limit=50),
         "pending_count": db.count_pending(),
         "awaiting_review": stats.get("state") == "awaiting_review",

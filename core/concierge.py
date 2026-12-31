@@ -32,7 +32,8 @@ from utils.notifier import Notifier
 INTENT_ASK_RESUME = "ask_resume"
 INTENT_ROUTINE_QA = "routine_qa"
 INTENT_ESCALATE = "escalate"
-VALID_INTENTS = (INTENT_ASK_RESUME, INTENT_ROUTINE_QA, INTENT_ESCALATE)
+INTENT_REJECT = "reject"
+VALID_INTENTS = (INTENT_ASK_RESUME, INTENT_ROUTINE_QA, INTENT_ESCALATE, INTENT_REJECT)
 
 # 命中即升级人工的子类型，用于决定推送事件与岗位状态
 ESCALATE_INTERVIEW = "interview"
@@ -55,10 +56,11 @@ DEFAULT_CONTACT_WORDS = (
 
 SYSTEM_PROMPT = """你是求职 Agent 的「收件箱管家」，负责判断 HR 的最新消息该怎么处理。
 
-三种意图：
+四种意图：
 1. ask_resume：HR 索要简历 / 附件 / 作品集。
 2. routine_qa：HR 问的是候选人事实库里能直接回答的常规问题（学历、所在城市、到岗时间、期望薪资、工作年限、是否用过某技术栈等）。
 3. escalate：约面试、谈薪资、追问项目细节或技术原理、要求候选人做承诺、事实库里没有答案的问题、语气暧昧需要人判断的消息。
+4. reject：HR 明确表示不合适、岗位已关闭、已招到等拒绝信号。
 
 铁律：
 - 只能依据事实库回答，禁止编造任何数字、经历、时间或承诺。
@@ -85,8 +87,8 @@ HR 最新消息：
 
 请输出 JSON：
 {{
-  "intent": "ask_resume | routine_qa | escalate",
-  "escalate_type": "interview | salary | tech_deep | other",
+  "intent": "ask_resume | routine_qa | escalate | reject",
+  "escalate_type": "interview | salary | tech_deep | contact | other",
   "fact_key": "routine_qa 时必须给出事实库里的键名，其他情况留空",
   "answer": "routine_qa 时的回复，其他情况留空字符串",
   "reason": "一句话判断依据，不超过 30 字"
@@ -128,6 +130,11 @@ def classify_by_rules(text: str, cfg: dict[str, Any]) -> tuple[str | None, str]:
     content = (text or "").strip().lower()
     if not content:
         return INTENT_ESCALATE, "other"
+
+    # 明确拒绝优先：不回复、不打扰，直接标记岗位状态
+    for kw in cfg.get("reject_keywords", []) or []:
+        if kw and str(kw).lower() in content:
+            return INTENT_REJECT, ""
 
     # 升级优先：约面/谈薪/技术追问命中即不自动回复
     for kw in cfg.get("escalate_keywords", []) or []:
@@ -320,6 +327,24 @@ class Concierge:
                 )
             return result
 
+        # 标准问答库：命中关键词直接用标准口径（不耗 Token，也避免编造）
+        qa = self._qa_match(content)
+        if qa is not None:
+            topic, answer = qa
+            result = IntentResult(
+                intent=INTENT_ROUTINE_QA,
+                fact_key=f"__qa__:{topic}",
+                answer=answer,
+                reason=f"命中问答库：{topic}",
+            )
+            result.answer, result.sanitized = sanitize_outbound(
+                result.answer, self.cfg.get("outbound_contact_words")
+            )
+            result.violations = verify_answer(
+                result.answer, self.profile, self.cfg, self.resume_text
+            )
+            return result
+
         low, high = self.cfg.get("reply_length", [20, 80])
         user_prompt = USER_PROMPT_TEMPLATE.format(
             facts_json=json.dumps(self.facts, ensure_ascii=False, indent=2),
@@ -364,6 +389,36 @@ class Concierge:
                 violations.append(f"事实库中不存在字段「{result.fact_key}」")
         violations += verify_answer(result.answer, self.profile, self.cfg, self.resume_text)
         return violations
+
+    def _qa_match(self, content: str) -> tuple[str, str] | None:
+        """匹配标准问答库，用 facts 填充模板；缺字段或模板为空则跳过。"""
+        low = (content or "").strip().lower()
+        if not low:
+            return None
+        for item in self.cfg.get("qa_library", []) or []:
+            if not isinstance(item, dict):
+                continue
+            topic = str(item.get("topic") or "").strip()
+            template = str(item.get("template") or "").strip()
+            if not topic or not template:
+                continue
+            if not any(kw and str(kw).lower() in low for kw in item.get("keywords", []) or []):
+                continue
+            missing: list[str] = []
+
+            def _fill(match: re.Match[str]) -> str:
+                key = match.group(1).strip()
+                value = str(self.facts.get(key, "")).strip()
+                if not value:
+                    missing.append(key)
+                return value
+
+            answer = re.sub(r"\{([^{}]+)\}", _fill, template).strip()
+            if missing:
+                logger.debug(f"问答库「{topic}」缺少事实字段 {missing}，回退 LLM 分类")
+                continue
+            return topic, answer
+        return None
 
     @staticmethod
     def _format_context(context: list[dict[str, Any]]) -> str:
@@ -444,6 +499,24 @@ class Concierge:
         }
 
         result = self.classify(content, context)
+
+        # 0) HR 明确拒绝：不回复、不升级，直接标记岗位状态
+        if result.intent == INTENT_REJECT:
+            record.update(
+                {
+                    "intent": INTENT_REJECT,
+                    "action": "marked_rejected",
+                    "needs_human": False,
+                    "reason": result.reason or "HR 明确拒绝",
+                }
+            )
+            job_id = record.get("job_id")
+            if job_id:
+                self.db.update_job(job_id, status="rejected")
+            logger.info(
+                f"HR 明确拒绝，岗位标记 rejected：{conv.get('company_name') or '-'} | {content[:40]}"
+            )
+            return record
 
         # 1) 升级人工
         if result.intent == INTENT_ESCALATE:
