@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import csv
 import io
+import json
 import subprocess
 import sys
 import time
@@ -43,6 +44,16 @@ def get_db():
         yield db
     finally:
         db.close()
+
+
+def _safe_json(text: str | None) -> Any:
+    """app_flags 里存的 JSON 安全解析；空/坏值返回 None。"""
+    if not text:
+        return None
+    try:
+        return json.loads(text)
+    except (ValueError, TypeError):
+        return None
 
 
 def tail_logs(lines: int = 200) -> list[str]:
@@ -76,6 +87,7 @@ class Runner:
         "followup": (["--followup"], True),
         "resume": (["--continue"], False),
         "resume_reject": (["--continue", "--reject"], False),
+        "resume_skip": (["--continue", "--skip"], False),
     }
 
     def __init__(self) -> None:
@@ -145,7 +157,7 @@ class StartRequest(BaseModel):
 
 
 class ReviewRequest(BaseModel):
-    action: str = "confirm"  # confirm = 确认话术已送达；reject = 未送达并回滚
+    action: str = "confirm"  # awaiting_review: confirm=已送达 reject=回滚；awaiting_approval: approve=放行 skip=跳过
 
 
 # ----------------------------------------------------------------------
@@ -202,6 +214,8 @@ def api_state(db: Database = Depends(get_db)) -> dict[str, Any]:
         "pending": db.list_pending(limit=50),
         "pending_count": db.count_pending(),
         "awaiting_review": stats.get("state") == "awaiting_review",
+        "awaiting_approval": stats.get("state") == "awaiting_approval",
+        "pending_approval": _safe_json(db.get_flag("pending_approval")),
         "first_apply_reviewed": db.get_flag("first_apply_reviewed") == "1",
         "recent_failures": db.list_apply_failures(limit=10),
         "runner": runner.status(),
@@ -267,15 +281,18 @@ def api_start(req: StartRequest) -> dict[str, Any]:
 
 @app.post("/api/review")
 def api_review(req: ReviewRequest, db: Database = Depends(get_db)) -> dict[str, Any]:
-    """首次真实投递的人工验收闸门：确认送达继续 / 未送达回滚（等价于 --continue [--reject]）。"""
+    """人工闸门：验收（confirm/reject）与投递前审批（approve/skip），等价于 --continue [--reject|--skip]。"""
     action = (req.action or "confirm").strip().lower()
-    if action not in {"confirm", "reject"}:
-        raise HTTPException(400, "action 只能是 confirm 或 reject")
-    stats = db.ensure_today()
-    if stats.get("state") != "awaiting_review":
-        raise HTTPException(409, "当前没有待验收的投递")
-    mode = "resume" if action == "confirm" else "resume_reject"
-    return runner.start(mode)
+    state = db.ensure_today().get("state")
+    if state == "awaiting_review":
+        mode_by_action = {"confirm": "resume", "reject": "resume_reject"}
+    elif state == "awaiting_approval":
+        mode_by_action = {"approve": "resume", "skip": "resume_skip"}
+    else:
+        raise HTTPException(409, "当前没有待验收或待审批的投递")
+    if action not in mode_by_action:
+        raise HTTPException(400, f"当前状态为 {state}，action 只能是 {'/'.join(mode_by_action)}")
+    return runner.start(mode_by_action[action])
 
 
 @app.get("/api/jobs/export")

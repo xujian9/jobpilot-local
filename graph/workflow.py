@@ -1,18 +1,21 @@
 """LangGraph 状态机：巡航 → 匹配 → 投递 → 风控闭环。
 
 节点职责：
-  guard  作息窗口 + 每日配额检查，决定下一步走向
-  sleep  不在窗口 / 配额用尽时阻塞等待（可 Ctrl+C）
-  scan   抓取新岗位入队；命中验证码 → Webhook + interrupt 挂起
-  match  每次只处理一条岗位（硬过滤 + 打分 + 话术质检）
-  apply  真实点击「立即沟通」并发送话术；命中验证码同样 interrupt
-  nap    每连续处理 15~20 个岗位强制休眠 5~8 分钟
+  guard   作息窗口 + 每日配额检查，决定下一步走向
+  sleep   不在窗口 / 配额用尽时阻塞等待（可 Ctrl+C）
+  scan    抓取新岗位入队；命中验证码 → Webhook + interrupt 挂起
+  match   每次只处理一条岗位（硬过滤 + 打分 + 话术质检）
+  approve 投递前人工审批（workflow.apply_approval 档位控制，off 时直通）
+  apply   真实点击「立即沟通」并发送话术；命中验证码同样 interrupt
+  review  首次真实投递后人工验收气泡（require_first_apply_review）
+  nap     每连续处理 15~20 个岗位强制休眠 5~8 分钟
 
 Checkpoint 用 SqliteSaver 落盘，验证码挂起后可用 `python main.py --continue` 恢复。
 """
 
 from __future__ import annotations
 
+import json
 import sqlite3
 from pathlib import Path
 from typing import Any, Callable, TypedDict
@@ -38,6 +41,7 @@ class PilotState(TypedDict, total=False):
     pending: list[dict[str, Any]]  # 待处理岗位队列
     current: dict[str, Any]  # 当前正在处理的岗位
     current_decision: str  # approved / dry_run / skipped / apply_failed
+    current_approval: str  # approved / skipped（投递前人工审批结果）
     processed: int
     applied: int
     since_nap: int
@@ -71,6 +75,11 @@ class PilotWorkflow:
         self.scan_batch = int(wf_cfg.get("scan_batch", 10))
         # 首次真实投递成功后强制暂停，人工验收气泡后再继续（防「以为发了其实没发」）
         self.require_first_apply_review = bool(wf_cfg.get("require_first_apply_review", True))
+        # 投递前人工审批档位：off=不审批 | once=第一条真实投递前审批 | every=每条都审批
+        self.apply_approval = str(wf_cfg.get("apply_approval", "off")).strip().lower()
+        if self.apply_approval not in {"off", "once", "every"}:
+            logger.warning(f"未知 apply_approval 档位：{self.apply_approval}，按 off 处理")
+            self.apply_approval = "off"
         self.checkpoint_path = resolve(wf_cfg.get("checkpoint_db", "./data/checkpoints.db"))
         self._conn: sqlite3.Connection | None = None
 
@@ -157,8 +166,58 @@ class PilotWorkflow:
             "pending": rest,
             "current": job,
             "current_decision": record["decision"],
+            "current_approval": "",
             "processed": processed,
         }
+
+    # ------------------------------------------------------------------
+    def _approval_payload(self, job: dict[str, Any]) -> dict[str, Any]:
+        return {
+            "reason": "apply_approval",
+            "job_id": job.get("job_id"),
+            "company_name": job.get("company_name"),
+            "job_title": job.get("job_title"),
+            "salary_range": job.get("salary_range"),
+            "match_score": job.get("match_score"),
+            "greeting": job.get("greeting", ""),
+            "detail_url": job.get("detail_url"),
+            "hint": "投递前人工放行：确认后发送话术；跳过则本次不投递该岗位。",
+        }
+
+    def _need_approval(self) -> bool:
+        if self.dry_run or self.apply_approval == "off":
+            return False
+        if self.apply_approval == "every":
+            return True
+        return self.db.get_flag("apply_approvals_done") != "1"  # once：第一条投递前
+
+    def _approve(self, state: PilotState) -> dict[str, Any]:
+        """投递前人工审批闸门（审批卡片）。
+
+        interrupt 恢复后本节点重放（幂等），approve/skip 的结果写入 current_approval，
+        由路由决定是否进入 apply。审批中的岗位信息同步写入 pending_approval 标志，
+        面板 /api/state 读取后展示审批卡片。
+        """
+        job = state.get("current") or {}
+        job_id = job.get("job_id")
+        if not self._need_approval():
+            return {"current_approval": "approved"}
+
+        self.db.set_flag("pending_approval", json.dumps(self._approval_payload(job), ensure_ascii=False))
+        decision = interrupt(self._approval_payload(job))
+        action = decision.get("action") if isinstance(decision, dict) else "approve"
+        self.db.set_flag("pending_approval", "")
+
+        if action in ("continue", "approve"):
+            if self.apply_approval == "once":
+                self.db.set_flag("apply_approvals_done", "1")
+            logger.success(f"人工放行 {job_id}，继续投递")
+            return {"current_approval": "approved"}
+
+        msg = "投递前人工审批未放行"
+        self.db.update_job(job_id, status="skipped", match_reason=msg)
+        logger.warning(f"人工审批跳过 {job_id}：{msg}")
+        return {"current_approval": "skipped", "note": msg}
 
     def _apply(self, state: PilotState) -> dict[str, Any]:
         job = state.get("current") or {}
@@ -267,6 +326,11 @@ class PilotWorkflow:
 
     def _route_after_match(self, state: PilotState) -> str:
         if state.get("current_decision") == "approved" and not self.dry_run:
+            return "approve"
+        return "nap"
+
+    def _route_after_approve(self, state: PilotState) -> str:
+        if state.get("current_approval") == "approved":
             return "apply"
         return "nap"
 
@@ -285,6 +349,7 @@ class PilotWorkflow:
         graph.add_node("sleep", self._sleep)
         graph.add_node("scan", self._scan)
         graph.add_node("match", self._match)
+        graph.add_node("approve", self._approve)
         graph.add_node("apply", self._apply)
         graph.add_node("review", self._review)
         graph.add_node("nap", self._nap)
@@ -297,7 +362,14 @@ class PilotWorkflow:
         )
         graph.add_edge("sleep", "guard")
         graph.add_edge("scan", "guard")
-        graph.add_conditional_edges("match", self._route_after_match, {"apply": "apply", "nap": "nap"})
+        graph.add_conditional_edges(
+            "match",
+            self._route_after_match,
+            {"approve": "approve", "nap": "nap"},
+        )
+        graph.add_conditional_edges(
+            "approve", self._route_after_approve, {"apply": "apply", "nap": "nap"}
+        )
         graph.add_conditional_edges(
             "apply", self._route_after_apply, {"review": "review", "nap": "nap"}
         )
@@ -345,7 +417,19 @@ class PilotWorkflow:
         interrupted = bool(snapshot.next)
         next_nodes = list(snapshot.next or [])
         if interrupted:
-            if "review" in next_nodes:
+            if "approve" in next_nodes:
+                cur = values.get("current") or {}
+                self.db.set_state("awaiting_approval")
+                self.db.set_flag(
+                    "pending_approval",
+                    json.dumps(self._approval_payload(cur), ensure_ascii=False),
+                )
+                logger.warning(
+                    f"投递待人工放行：{cur.get('company_name') or '-'} / {cur.get('job_title') or '-'}。"
+                    f"可在面板审批卡片确认，或执行：python main.py --continue --thread {thread_id}；"
+                    f"跳过该岗位执行：python main.py --continue --skip --thread {thread_id}"
+                )
+            elif "review" in next_nodes:
                 cur = values.get("current") or {}
                 self.db.set_state("awaiting_review")
                 logger.warning(
@@ -361,4 +445,5 @@ class PilotWorkflow:
                 )
         else:
             self.db.set_state("idle")
+            self.db.set_flag("pending_approval", "")  # 正常结束/收工时清掉残留审批卡片
         return {"interrupted": interrupted, "next": next_nodes, "state": values}

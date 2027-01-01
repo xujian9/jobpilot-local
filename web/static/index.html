@@ -613,7 +613,7 @@ const FUNNEL = [
   ['scanned', '已抓取', '--st-scanned'],
   ['skipped', '已淘汰', '--st-skipped'],
 ];
-const STATE_LABELS = { idle: '空闲', running: '运行中', awaiting_review: '待验收', captcha_paused: '验证码挂起', captcha_frozen: '验证码冻结', quota_reached: '配额已满' };
+const STATE_LABELS = { idle: '空闲', running: '运行中', awaiting_review: '待验收', awaiting_approval: '待审批', captcha_paused: '验证码挂起', captcha_frozen: '验证码冻结', quota_reached: '配额已满' };
 const MODE_LABELS = { auto: '巡航投递', inbox: '处理收件箱', inbox_loop: '持续托管收件箱', followup: '自动跟进', resume: '验收通过·继续投递', resume_reject: '验收未送达·回滚' };
 const ESCALATE_LABELS = { interview: '面试邀请', salary: '薪资沟通', tech_deep: '技术深问', contact: '联系方式', other: '其他' };
 
@@ -740,6 +740,22 @@ function tickRunner(){
 function renderBanners(s){
   const parts = [];
   const st = (s.today || {}).state || 'idle';
+  if(s.awaiting_approval && s.pending_approval){
+    const pa = s.pending_approval;
+    parts.push(`
+      <div class="banner">
+        <div class="b-icon">${ICON.shield}</div>
+        <div style="min-width:0;flex:1">
+          <h3>投递待人工放行：${esc(pa.company_name || '未知公司')} · ${esc(pa.job_title || '-')}</h3>
+          <p>匹配分 ${esc(pa.match_score ?? '-')} · 话术预览：${esc((pa.greeting || '').slice(0, 80))}${(pa.greeting || '').length > 80 ? '…' : ''}</p>
+          <div class="cmd-row">
+            <button class="btn sm" type="button" data-review="approve">${ICON.check}确认投递</button>
+            <button class="btn ghost sm" type="button" data-review="skip">跳过该岗位</button>
+            <span class="muted" style="font-size:11.5px">命令行等价：<code class="cmd">python main.py --continue</code> / <code class="cmd">python main.py --continue --skip</code></span>
+          </div>
+        </div>
+      </div>`);
+  }
   if(s.awaiting_review){
     parts.push(`
       <div class="banner">
@@ -801,7 +817,7 @@ function renderOverview(s){
   const pct = limit ? Math.min(100, Math.round(used / limit * 100)) : 0;
   const st = t.state || 'idle';
   const stLabel = STATE_LABELS[st] || st;
-  const stCls = st === 'idle' ? '' : (st === 'awaiting_review' || st === 'quota_reached' ? 'warn' : ((st === 'captcha_paused' || st === 'captcha_frozen') ? 'danger' : 'ok'));
+  const stCls = st === 'idle' ? '' : (st === 'awaiting_review' || st === 'awaiting_approval' || st === 'quota_reached' ? 'warn' : ((st === 'captcha_paused' || st === 'captcha_frozen') ? 'danger' : 'ok'));
   const running = !!(s.runner && s.runner.running);
   const pending = Number(s.pending_count) || 0;
 
@@ -1386,10 +1402,13 @@ document.addEventListener('click', async (e) => {
   const reviewBtn = e.target.closest('[data-review]');
   if(reviewBtn){
     const action = reviewBtn.dataset.review;
-    const msg = action === 'confirm'
-      ? '确认话术气泡已送达？确认后状态机将继续投递（等价于 python main.py --continue）。'
-      : '确认话术未送达？将回滚该岗位状态并扣减今日投递计数（等价于 python main.py --continue --reject）。';
-    if(!confirm(msg)) return;
+    const msgs = {
+      confirm: '确认话术气泡已送达？确认后状态机将继续投递（等价于 python main.py --continue）。',
+      reject: '确认话术未送达？将回滚该岗位状态并扣减今日投递计数（等价于 python main.py --continue --reject）。',
+      approve: '确认投递该岗位？将真实发送已生成的话术（等价于 python main.py --continue）。',
+      skip: '确认跳过该岗位？本次运行不再投递它（等价于 python main.py --continue --skip）。',
+    };
+    if(!confirm(msgs[action] || '确认执行？')) return;
     reviewBtn.disabled = true;
     try{
       await api('/api/review', {
@@ -1397,7 +1416,7 @@ document.addEventListener('click', async (e) => {
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ action: action }),
       });
-      toast(action === 'confirm' ? '已确认，状态机继续投递' : '已回滚，可重新运行');
+      toast({ confirm: '已确认，状态机继续投递', reject: '已回滚，可重新运行', approve: '已放行，开始投递', skip: '已跳过该岗位' }[action] || '已执行');
       await refresh();
     }catch(err){
       toast(err.message, true);

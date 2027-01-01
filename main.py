@@ -320,7 +320,12 @@ def cmd_auto(args: argparse.Namespace, resume: bool = False) -> int:
             if not adapter.ensure_login(wait_seconds=args.login_wait):
                 return 1
             if resume:
-                payload = {"action": "reject"} if getattr(args, "reject", False) else {"action": "continue"}
+                if getattr(args, "reject", False):
+                    payload = {"action": "reject"}
+                elif getattr(args, "skip", False):
+                    payload = {"action": "skip"}
+                else:
+                    payload = {"action": "continue"}
                 result = workflow.run(thread_id, resume=True, resume_payload=payload)
             else:
                 keywords = args.keywords or profile_row["keywords"]
@@ -675,6 +680,11 @@ def build_parser() -> argparse.ArgumentParser:
         "--reject",
         action="store_true",
         help="配合 --continue：首次投递人工验收未通过（话术未送达），回滚该岗位状态",
+    )
+    parser.add_argument(
+        "--skip",
+        action="store_true",
+        help="配合 --continue：投递前人工审批不放行，跳过该岗位（本次运行不再投递它）",
     )
     parser.add_argument("--inbox", action="store_true", help="处理未读 HR 消息（分类 / 自动回复 / 发简历 / 升级人工）")
     parser.add_argument("--loop", action="store_true", help="配合 --inbox：按间隔持续轮询未读消息")

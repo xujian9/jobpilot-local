@@ -62,8 +62,9 @@
 │   ├── settings.yaml           # 全局配置（LLM / 浏览器 / 风控 / 匹配 / 托管 / 面板）
 │   └── selectors/platform.yaml # 招聘平台 DOM 选择器（页面改版只改这里）
 ├── browser/
+│   ├── platform_base.py        # 平台适配层抽象（接口契约，接新平台只需实现它）
 │   ├── driver.py               # Chrome 启动、元素查找、拟人操作、验证码检测
-│   └── platform_adapter.py     # 登录、搜索、列表/详情抓取、投递、聊天页读写
+│   └── platform_adapter.py     # PlatformBase 实现：登录、搜索、抓取、投递、聊天页读写
 ├── core/
 │   ├── profiler.py             # 简历解析 → 画像
 │   ├── matcher.py              # 打分 + 话术生成 + 质检重写
@@ -116,6 +117,7 @@ python main.py --status
 
 `config/settings.yaml` 中 `dry_run: false` 后才会真正点击「立即沟通」并发送话术。**建议先用演习模式确认打分与话术质量，再小批量开启。**
 
+- **投递前审批卡片**：`workflow.apply_approval` 档位控制——`off` 不审批（默认）、`once` 第一条真实投递前放行一次、`every` 每条都审批。审批挂起时面板出现审批卡片（公司/岗位/匹配分/话术预览 + 「确认投递 / 跳过」按钮），命令行等价 `python main.py --continue` / `python main.py --continue --skip`。
 - **首次投递人工验收**：第一条真实投递成功后状态机会停在 `awaiting_review`，请到浏览器会话核对发送话术的气泡——确认已送达执行 `python main.py --continue`，若未送达执行 `python main.py --continue --reject` 回滚该岗位状态并扣减计数；**也可以直接在面板验收横幅里点按钮完成**（等价接口 `/api/review`）。验收通过后（`first_apply_reviewed` 标记）后续投递不再暂停。可通过 `workflow.require_first_apply_review: false` 关闭。
 - **投递失败诊断**：每次失败会记录卡在哪一步（`stage/code/detail`，如 `find_chat_button/button_missing`、`verify_bubble/bubble_not_found`），可在 `python main.py --status` 的「最近投递失败」与面板岗位库的「诊断」列查看。
 - **频率护栏**：真实投递模式下 `--auto` 受 `guardian.rounds_per_day`（默认 1 轮/日）与 `round_cooldown_hours`（默认 4 小时）限制，`--status` 与面板可看今日轮次、冷却剩余与冻结状态；多城市轮换列表 `scan.city_codes` 受 `guardian.max_cities`（默认 5）限制。
@@ -135,7 +137,7 @@ python main.py --status
 ## 测试
 
 ```bash
-python -m pytest -q        # 70 个用例：黑名单/否定词、意图分类、脱敏、护栏、DB 迁移、面板 API、通知渠道
+python -m pytest -q        # 86 个用例：黑名单/否定词、意图分类、脱敏、护栏、DB 迁移、审批闸门、面板 API、通知渠道
 ```
 
 ## Webhook 通知（可选）
@@ -158,6 +160,7 @@ python -m pytest -q        # 70 个用例：黑名单/否定词、意图分类�
 | `match.greeting_variants` | 话术 A/B 变体列表（`name` + `instruction`），每次匹配随机选一套；留空则用默认风格 |
 | `guardian.*` | 工作时段、每日配额、每日轮次与轮间冷却、城市上限、验证码当日冻结、强制休眠 |
 | `workflow.require_first_apply_review` | 首次真实投递后是否暂停等待人工验收（默认 `true`） |
+| `workflow.apply_approval` | 投递前人工审批档位：`off` / `once`（第一条前）/ `every`（每条前），面板审批卡片确认或跳过 |
 | `concierge.*` | 自动回复字数、升级人工关键词、越权承诺词、联系方式关键词、回复脱敏词表、标准问答库 `qa_library`、拒绝关键词 `reject_keywords` |
 | `followup.*` | 自动跟进：开关、投递后等待天数 `after_days`、最长天数 `max_days`、单次上限、跟进话术模板 |
 | `web.*` | 面板监听地址与端口（默认仅本机） |
@@ -173,7 +176,7 @@ python -m pytest -q        # 70 个用例：黑名单/否定词、意图分类�
 - 翻页已接入（`scan.max_pages`，默认 1），但翻页选择器尚未在登录态下实测；如翻页失败会自动回退为只抓第一页。
 - 「发送附件简历」已加入发送后气泡/卡片确认（未确认即降级人工接管），但上传控件与简历卡片选择器尚未在真实会话里全链路实测，首次使用请盯一下。
 - 未读角标选择器仅在无未读会话的场景下验证过，首次遇到 HR 主动回复时建议核对面板/日志。
-- 当前项目没有自动化测试目录，关键逻辑靠运行验证；欢迎补充单元测试（见 `ROADMAP.md`）。
+- 测试套件在 `tests/`（86 个 pytest 用例，`python -m pytest -q` 一键运行），覆盖黑名单否定词、意图分类、脱敏、护栏、DB 迁移、面板 API 与通知渠道；浏览器真实交互（翻页、发附件、未读角标）无法离线验证，首次使用请盯着面板/日志。
 
 ## License
 

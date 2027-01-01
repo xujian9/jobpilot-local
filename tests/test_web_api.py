@@ -31,7 +31,11 @@ class TestReview:
         r = client.post("/api/review", json={"action": "confirm"})
         assert r.status_code == 409
 
-    def test_bad_action(self, client):
+    def test_bad_action(self, client, db):
+        # 无挂起任务：先撞 409
+        assert client.post("/api/review", json={"action": "haha"}).status_code == 409
+        # 有挂起任务但 action 不匹配当前状态：400
+        db.set_state("awaiting_review")
         assert client.post("/api/review", json={"action": "haha"}).status_code == 400
 
     def test_start_resume_blocked(self, client):
@@ -41,6 +45,36 @@ class TestReview:
 
     def test_unknown_mode(self, client):
         assert client.post("/api/start", json={"mode": "nope"}).status_code == 400
+
+    def test_awaiting_review_actions(self, client, db, monkeypatch):
+        db.set_state("awaiting_review")
+        calls = []
+        monkeypatch.setattr("web.app.runner.start", lambda mode, limit=None: calls.append(mode) or {"ok": True})
+        assert client.post("/api/review", json={"action": "confirm"}).status_code == 200
+        assert client.post("/api/review", json={"action": "reject"}).status_code == 200
+        # 验收状态下不能走审批动作
+        assert client.post("/api/review", json={"action": "approve"}).status_code == 400
+        assert calls == ["resume", "resume_reject"]
+
+    def test_awaiting_approval_actions(self, client, db, monkeypatch):
+        db.set_state("awaiting_approval")
+        calls = []
+        monkeypatch.setattr("web.app.runner.start", lambda mode, limit=None: calls.append(mode) or {"ok": True})
+        assert client.post("/api/review", json={"action": "approve"}).status_code == 200
+        assert client.post("/api/review", json={"action": "skip"}).status_code == 200
+        # 审批状态下不能走验收动作
+        assert client.post("/api/review", json={"action": "confirm"}).status_code == 400
+        assert calls == ["resume", "resume_skip"]
+
+    def test_approval_card_in_state(self, client, db):
+        import json as _json
+
+        card = {"reason": "apply_approval", "job_id": "j9", "company_name": "X公司", "greeting": "你好"}
+        db.set_flag("pending_approval", _json.dumps(card, ensure_ascii=False))
+        s = client.get("/api/state").json()
+        assert s["pending_approval"]["job_id"] == "j9"
+        db.set_flag("pending_approval", "")
+        assert client.get("/api/state").json()["pending_approval"] is None
 
 
 class TestExport:

@@ -21,6 +21,7 @@ from urllib.parse import quote, urljoin
 from loguru import logger
 
 from browser.driver import BrowserDriver, CaptchaDetectedError
+from browser.platform_base import PlatformBase
 from storage.db import Database
 
 
@@ -84,7 +85,9 @@ def parse_job_id(href: str) -> str:
     return ""
 
 
-class PlatformAdapter:
+class PlatformAdapter(PlatformBase):
+    """招聘平台适配器：实现 PlatformBase 声明的全部能力。"""
+
     def __init__(self, driver: BrowserDriver, db: Database):
         self.driver = driver
         self.db = db
