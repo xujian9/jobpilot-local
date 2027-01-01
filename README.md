@@ -116,11 +116,31 @@ python main.py --status
 
 `config/settings.yaml` 中 `dry_run: false` 后才会真正点击「立即沟通」并发送话术。**建议先用演习模式确认打分与话术质量，再小批量开启。**
 
-- **首次投递人工验收**：第一条真实投递成功后状态机会停在 `awaiting_review`，请到浏览器会话核对发送话术的气泡——确认已送达执行 `python main.py --continue`，若未送达执行 `python main.py --continue --reject` 回滚该岗位状态并扣减计数。验收通过后（`first_apply_reviewed` 标记）后续投递不再暂停。可通过 `workflow.require_first_apply_review: false` 关闭。
+- **首次投递人工验收**：第一条真实投递成功后状态机会停在 `awaiting_review`，请到浏览器会话核对发送话术的气泡——确认已送达执行 `python main.py --continue`，若未送达执行 `python main.py --continue --reject` 回滚该岗位状态并扣减计数；**也可以直接在面板验收横幅里点按钮完成**（等价接口 `/api/review`）。验收通过后（`first_apply_reviewed` 标记）后续投递不再暂停。可通过 `workflow.require_first_apply_review: false` 关闭。
 - **投递失败诊断**：每次失败会记录卡在哪一步（`stage/code/detail`，如 `find_chat_button/button_missing`、`verify_bubble/bubble_not_found`），可在 `python main.py --status` 的「最近投递失败」与面板岗位库的「诊断」列查看。
 - **频率护栏**：真实投递模式下 `--auto` 受 `guardian.rounds_per_day`（默认 1 轮/日）与 `round_cooldown_hours`（默认 4 小时）限制，`--status` 与面板可看今日轮次、冷却剩余与冻结状态；多城市轮换列表 `scan.city_codes` 受 `guardian.max_cities`（默认 5）限制。
 - **验证码当日冻结**：任意命令命中验证码后记录当日冻结，当天不再允许 `--scan` / `--auto` / `--inbox` / `--continue`，次日自动恢复。如已人工确认账号安全，可将 `guardian.freeze_after_captcha` 设为 `false`。
 - **黑名单否定词**：`scan.blacklist_keywords` 支持「非外包」「不驻场」「无需驻场」等否定写法不误杀，ASCII 关键词按词边界匹配。
+
+## 面板功能（`python main.py --web`）
+
+- **今日概览**：KPI、投递配额进度、岗位状态分布、阶段漏斗、话术 A/B 回复率、**近 7 日趋势**（浏览/投递/回复柱状）。
+- **操作台**：一键启停巡航/收件箱/自动跟进（子进程），运行中显示模式、PID、命令与耗时。
+- **岗位库**：状态筛选、关键词搜索、下拉或点击表头排序、行展开看 JD/话术/失败诊断，详情一键复制话术与 JD，**按当前筛选导出 CSV**。
+- **待人工接管**：按升级类型（面试/薪资/联系方式…）筛选，一键复制消息、单条或全部标记已处理。
+- **失败诊断**：最近 10 条投递失败的 `stage/code/detail`。
+- **运行日志**：级别筛选（全部/警告与错误/仅错误）、关键词搜索、自动滚动、一键复制。
+- **快捷键**：`R` 立即刷新 · `/` 聚焦岗位搜索 · `T` 切换明暗主题 · `Esc` 清空搜索/失焦。
+
+## 测试
+
+```bash
+python -m pytest -q        # 70 个用例：黑名单/否定词、意图分类、脱敏、护栏、DB 迁移、面板 API、通知渠道
+```
+
+## Webhook 通知（可选）
+
+`notify.enabled: true` 后按 `notify_on` 订阅事件推送（验证码、配额用尽、约面、需人工接管、任务异常）。支持飞书 / 钉钉 / 企业微信 / Server酱；**webhook 建议放环境变量 `JOBPILOT_WEBHOOK`**，不要提交进版本库。通知失败只记日志，不影响主流程。
 
 ## 配置要点（`config/settings.yaml`）
 

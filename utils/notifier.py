@@ -1,25 +1,48 @@
-"""Webhook 通知：飞书 / 钉钉 / Server酱。
+"""Webhook 通知：飞书 / 钉钉 / 企业微信 / Server酱。
 
 设计原则：通知失败绝不能影响主流程，一律只记日志。
+
+配置（`config/settings.yaml` 的 `notify` 段）：
+    enabled: true
+    channel: feishu | dingtalk | wecom | serverchan
+    webhook: 留空时回退读取环境变量 JOBPILOT_WEBHOOK（避免把 webhook 写进版本库）
+    notify_on: [captcha, quota, interview, escalate, error]
 """
 
 from __future__ import annotations
 
+import os
 from typing import Any
 
 import httpx
 from loguru import logger
+
+CHANNELS = ("feishu", "dingtalk", "wecom", "serverchan")
 
 
 class Notifier:
     def __init__(self, settings: dict[str, Any]):
         cfg = settings.get("notify", {})
         self.enabled = bool(cfg.get("enabled", False))
-        self.channel = str(cfg.get("channel", "feishu")).lower()
-        self.webhook = str(cfg.get("webhook", "")).strip()
+        self.channel = str(cfg.get("channel", "feishu")).strip().lower()
+        self.webhook = str(cfg.get("webhook", "") or "").strip() or os.environ.get(
+            "JOBPILOT_WEBHOOK", ""
+        ).strip()
         self.notify_on = set(cfg.get("notify_on", []) or [])
 
     # ------------------------------------------------------------------
+    def _payload(self, text: str, title: str, content: str) -> dict[str, Any] | None:
+        """按渠道构造请求体；未知渠道返回 None。"""
+        if self.channel == "feishu":
+            return {"msg_type": "text", "content": {"text": text}}
+        if self.channel == "dingtalk":
+            return {"msgtype": "text", "text": {"content": text}}
+        if self.channel == "wecom":
+            return {"msgtype": "text", "text": {"content": text}}
+        if self.channel == "serverchan":
+            return {"title": f"JobPilot {title}", "desp": content}
+        return None
+
     def send(self, event: str, title: str, content: str) -> bool:
         """按事件类型推送。返回是否真的发送成功。"""
         if not self.enabled:
@@ -33,20 +56,15 @@ class Notifier:
             return False
 
         text = f"【JobPilot】{title}\n{content}"
+        payload = self._payload(text, title, content)
+        if payload is None:
+            logger.warning(f"未知通知渠道: {self.channel}（可选：{'/'.join(CHANNELS)}）")
+            return False
         try:
-            if self.channel == "feishu":
-                payload: dict[str, Any] = {"msg_type": "text", "content": {"text": text}}
-                resp = httpx.post(self.webhook, json=payload, timeout=10)
-            elif self.channel == "dingtalk":
-                payload = {"msgtype": "text", "text": {"content": text}}
-                resp = httpx.post(self.webhook, json=payload, timeout=10)
-            elif self.channel == "serverchan":
-                resp = httpx.post(
-                    self.webhook, data={"title": f"JobPilot {title}", "desp": content}, timeout=10
-                )
+            if self.channel == "serverchan":
+                resp = httpx.post(self.webhook, data=payload, timeout=10)
             else:
-                logger.warning(f"未知通知渠道: {self.channel}")
-                return False
+                resp = httpx.post(self.webhook, json=payload, timeout=10)
 
             ok = resp.status_code < 300
             if ok:

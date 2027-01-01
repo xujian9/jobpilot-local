@@ -696,11 +696,7 @@ def build_parser() -> argparse.ArgumentParser:
     return parser
 
 
-def main() -> int:
-    setup_logging()
-    parser = build_parser()
-    args = parser.parse_args()
-
+def _dispatch(parser: argparse.ArgumentParser, args: argparse.Namespace) -> int:
     if args.init:
         if not args.resume or not args.role:
             parser.error("--init 需要同时提供 --resume <pdf路径> 和 --role <目标职业>")
@@ -726,6 +722,28 @@ def main() -> int:
 
     parser.print_help()
     return 0
+
+
+def main() -> int:
+    setup_logging()
+    parser = build_parser()
+    args = parser.parse_args()
+    try:
+        return _dispatch(parser, args)
+    except KeyboardInterrupt:
+        logger.warning("用户中断，已退出")
+        return 130
+    except Exception as exc:  # noqa: BLE001 - 兜底：记录并推送，未捕获异常不静默
+        logger.exception(f"未捕获异常：{type(exc).__name__}: {exc}")
+        try:
+            from utils.notifier import Notifier
+
+            Notifier(load_settings()).send(
+                "error", "任务异常退出", f"{type(exc).__name__}: {exc}"
+            )
+        except Exception:  # noqa: BLE001 - 通知失败不影响退出码
+            pass
+        return 1
 
 
 if __name__ == "__main__":

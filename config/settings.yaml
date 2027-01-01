@@ -272,8 +272,8 @@ workflow:
 # ------------------------------------------------------------
 notify:
   enabled: false
-  channel: "feishu"            # feishu | dingtalk | serverchan
-  webhook: ""                  # 留空则读取环境变量 JOBPILOT_WEBHOOK
+  channel: "feishu"            # feishu | dingtalk | wecom | serverchan
+  webhook: ""                  # 留空则读取环境变量 JOBPILOT_WEBHOOK（建议用环境变量，别把 webhook 提交进版本库）
   notify_on:
     - "captcha"                # 命中验证码
     - "quota"                  # 配额用尽

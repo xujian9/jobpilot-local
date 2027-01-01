@@ -28,3 +28,6 @@ promo/
 .vscode/
 .idea/
 .DS_Store
+
+# pytest 本地临时目录
+.pytest_tmp/

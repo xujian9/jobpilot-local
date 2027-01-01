@@ -193,6 +193,35 @@ html[data-theme="dark"] .i-moon{display:none}
 .vstat .vs{font-size:11px;color:var(--muted);margin-top:3px}
 .dotc{width:8px;height:8px;border-radius:50%;display:inline-block;flex:none}
 
+/* ---------- 近 7 日趋势 ---------- */
+.trend-wrap{margin-top:14px;padding-top:14px;border-top:1px dashed var(--border)}
+.trend-rows{display:flex;flex-direction:column;gap:8px}
+.trow{display:flex;align-items:center;gap:10px}
+.trow .tl{width:76px;flex:none;font-size:12px;color:var(--muted);display:flex;justify-content:space-between;gap:6px}
+.trow .tl b{color:var(--text);font-variant-numeric:tabular-nums;font-weight:650}
+.tbars{flex:1;display:grid;gap:6px;height:36px;align-items:end}
+.tbars i{display:block;width:100%;min-height:2px;border-radius:4px 4px 2px 2px;transition:height .3s}
+.tbars i.zero{opacity:.3}
+.trend-axis{display:grid;gap:6px;margin:6px 0 0 86px;font-size:11px;color:var(--muted);text-align:center}
+.trend-axis span.today{color:var(--brand);font-weight:600}
+
+/* ---------- 表头排序 / 小工具 ---------- */
+th[data-sort]{cursor:pointer;user-select:none}
+th[data-sort]:hover{color:var(--text)}
+th[data-sort].sorted{color:var(--brand)}
+th[data-sort].sorted::after{content:" ↓";font-size:10px}
+th[data-sort].sorted.asc::after{content:" ↑"}
+.dl-row{display:flex;align-items:center;gap:8px;margin-bottom:2px}
+.dl-row .dl{margin-bottom:0}
+.link-btn{
+  font-size:11px;padding:1px 7px;border-radius:6px;border:1px solid var(--border-strong);
+  background:var(--surface);color:var(--text-2);cursor:pointer;transition:.15s;
+}
+.link-btn:hover{border-color:var(--brand);color:var(--brand)}
+.pending-filters{margin-bottom:10px}
+.pending-filters:empty{display:none}
+.log-search{min-width:150px}
+
 /* ---------- 表单与按钮 ---------- */
 input[type=text],input[type=number],select{
   background:var(--surface);color:var(--text);border:1px solid var(--border-strong);border-radius:8px;
@@ -447,6 +476,11 @@ tr.detail-row td{padding:0 12px 14px;background:var(--surface-2)}
         <div class="funnel-title"><span>话术 A/B 归因</span><span>回复率 = (已回复 + 约面) / 真实投递</span></div>
         <div class="variant-stats" id="variantStats"></div>
       </div>
+      <div class="trend-wrap" id="trendWrap" style="display:none">
+        <div class="funnel-title"><span>近 7 日趋势</span><span id="trendRange"></span></div>
+        <div class="trend-rows" id="trendRows"></div>
+        <div class="trend-axis" id="trendAxis"></div>
+      </div>
     </div>
   </section>
 
@@ -496,6 +530,8 @@ tr.detail-row td{padding:0 12px 14px;background:var(--surface-2)}
       <div class="card-head">
         <h2>岗位库</h2>
         <span id="jobShown" class="hint"></span>
+        <span class="spacer"></span>
+        <button id="btnExport" class="btn ghost sm" type="button">导出 CSV</button>
       </div>
       <div class="toolbar">
         <div id="jobChips" class="chips"></div>
@@ -508,6 +544,8 @@ tr.detail-row td{padding:0 12px 14px;background:var(--surface-2)}
             <option value="time">最新抓取</option>
             <option value="score">匹配分从高到低</option>
             <option value="company">公司名 A-Z</option>
+            <option value="title">岗位名 A-Z</option>
+            <option value="salary">薪资从高到低</option>
           </select>
         </div>
       </div>
@@ -517,6 +555,7 @@ tr.detail-row td{padding:0 12px 14px;background:var(--surface-2)}
     <div class="side-stack">
       <section class="card">
         <div class="card-head"><h2>待人工接管 <span id="pendingCount" class="pill">0</span></h2><button id="btnHandleAll" class="btn ghost sm" type="button">全部标记已处理</button></div>
+        <div id="pendingFilters" class="chips pending-filters"></div>
         <div id="pending"></div>
       </section>
       <section class="card">
@@ -530,9 +569,11 @@ tr.detail-row td{padding:0 12px 14px;background:var(--surface-2)}
     <div class="card-head">
       <h2>运行日志</h2>
       <div class="log-toolbar">
+        <input id="logSearch" class="sm log-search" type="text" placeholder="搜索日志关键词" aria-label="搜索日志关键词">
         <select id="logFilter" class="sm" aria-label="日志级别筛选">
           <option value="all">全部级别</option>
           <option value="warn">仅警告与错误</option>
+          <option value="err">仅错误</option>
         </select>
         <label class="checkbox"><input id="logAutoScroll" type="checkbox" checked> 自动滚动</label>
         <button id="btnCopyLogs" class="btn ghost sm" type="button">复制</button>
@@ -573,7 +614,7 @@ const FUNNEL = [
   ['skipped', '已淘汰', '--st-skipped'],
 ];
 const STATE_LABELS = { idle: '空闲', running: '运行中', awaiting_review: '待验收', captcha_paused: '验证码挂起', captcha_frozen: '验证码冻结', quota_reached: '配额已满' };
-const MODE_LABELS = { auto: '巡航投递', inbox: '处理收件箱', inbox_loop: '持续托管收件箱', followup: '自动跟进' };
+const MODE_LABELS = { auto: '巡航投递', inbox: '处理收件箱', inbox_loop: '持续托管收件箱', followup: '自动跟进', resume: '验收通过·继续投递', resume_reject: '验收未送达·回滚' };
 const ESCALATE_LABELS = { interview: '面试邀请', salary: '薪资沟通', tech_deep: '技术深问', contact: '联系方式', other: '其他' };
 
 const ICON = {
@@ -600,9 +641,12 @@ const expandedJobs = new Set();
 let lastLogsRaw = [];
 let lastLogsSig = '';
 let logFilter = 'all';
+let logQuery = '';
 let logAutoScroll = true;
 let runnerBase = null;
 let limitTouched = false;
+let pendingFilter = '';
+let sortAsc = false;
 
 function esc(s){
   return String(s ?? '').replace(/[&<>"]/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
@@ -702,12 +746,11 @@ function renderBanners(s){
         <div class="b-icon">${ICON.pause}</div>
         <div style="min-width:0;flex:1">
           <h3>首次真实投递待人工验收</h3>
-          <p>请到浏览器会话核对话术气泡：确认已送达执行下面的继续命令；若未送达则执行回滚命令。验收完成前状态机不会继续投递。</p>
+          <p>请到浏览器会话核对话术气泡：已送达点「确认继续」，未送达点「回滚」。验收完成前状态机不会继续投递。</p>
           <div class="cmd-row">
-            <code class="cmd">python main.py --continue</code>
-            <button class="copy-btn" type="button" data-copy="python main.py --continue">复制</button>
-            <code class="cmd">python main.py --continue --reject</code>
-            <button class="copy-btn" type="button" data-copy="python main.py --continue --reject">复制</button>
+            <button class="btn sm" type="button" data-review="confirm">${ICON.check}确认已送达，继续投递</button>
+            <button class="btn ghost sm" type="button" data-review="reject">未送达，回滚</button>
+            <span class="muted" style="font-size:11.5px">命令行等价：<code class="cmd">python main.py --continue</code> / <code class="cmd">python main.py --continue --reject</code></span>
           </div>
         </div>
       </div>`);
@@ -826,6 +869,37 @@ function renderOverview(s){
   }else{
     $('variantWrap').style.display = 'none';
   }
+
+  renderTrend(s.trend || []);
+}
+
+function renderTrend(trend){
+  const wrap = $('trendWrap');
+  if(!trend.length){ wrap.style.display = 'none'; return; }
+  wrap.style.display = '';
+  const today = new Date().toLocaleDateString('sv-SE');
+  const cols = `repeat(${trend.length},minmax(0,1fr))`;
+  const series = [
+    ['浏览', 'scanned', '--st-scanned'],
+    ['投递', 'applied', '--st-applied'],
+    ['回复', 'replied', '--st-replied'],
+  ];
+  const rows = series.map(([label, key, cssVar]) => {
+    const max = Math.max(1, ...trend.map(d => Number(d[key]) || 0));
+    const sum = trend.reduce((acc, d) => acc + (Number(d[key]) || 0), 0);
+    const bars = trend.map(d => {
+      const v = Number(d[key]) || 0;
+      const h = Math.max(v ? 12 : 3, Math.round(v / max * 100));
+      return `<i class="${v ? '' : 'zero'}" style="height:${h}%;background:var(${cssVar})" title="${esc(d.date)} ${label} ${v}"></i>`;
+    }).join('');
+    return `<div class="trow"><div class="tl"><span>${label}</span><b>${sum}</b></div><div class="tbars" style="grid-template-columns:${cols}">${bars}</div></div>`;
+  }).join('');
+  setIfChanged($('trendRows'), rows);
+  const axis = trend.map(d => `<span class="${d.date === today ? 'today' : ''}" title="${esc(d.date)}">${esc(d.date.slice(5))}</span>`).join('');
+  const axisEl = $('trendAxis');
+  axisEl.style.gridTemplateColumns = cols;
+  setIfChanged(axisEl, axis);
+  $('trendRange').textContent = trend[0].date.slice(5) + ' ~ ' + trend[trend.length - 1].date.slice(5);
 }
 
 // ---------------- 操作台 ----------------
@@ -926,9 +1000,24 @@ function setUploadOpen(open){
 
 // ---------------- 待接管与失败 ----------------
 function renderPending(s){
-  const list = s.pending || [];
-  $('pendingCount').textContent = s.pending_count ?? list.length;
-  $('btnHandleAll').style.display = list.length ? '' : 'none';
+  const all = s.pending || [];
+  $('pendingCount').textContent = s.pending_count ?? all.length;
+  $('btnHandleAll').style.display = all.length ? '' : 'none';
+
+  // 类型筛选 chips
+  const types = {};
+  all.forEach(m => { const t = m.escalate_type || 'other'; types[t] = (types[t] || 0) + 1; });
+  if(pendingFilter && !types[pendingFilter]) pendingFilter = '';
+  let chips = '';
+  if(all.length){
+    chips = `<button class="chip ${pendingFilter === '' ? 'active' : ''}" type="button" data-ptype="">全部 <span class="n">${all.length}</span></button>`;
+    chips += Object.keys(types).sort().map(t =>
+      `<button class="chip ${pendingFilter === t ? 'active' : ''}" type="button" data-ptype="${esc(t)}">${esc(ESCALATE_LABELS[t] || t)} <span class="n">${types[t]}</span></button>`
+    ).join('');
+  }
+  setIfChanged($('pendingFilters'), chips);
+
+  const list = pendingFilter ? all.filter(m => (m.escalate_type || 'other') === pendingFilter) : all;
   const html = list.length ? list.map(m => {
     const type = m.escalate_type || 'other';
     const copyText = `${m.company_name || '未知公司'} · ${m.hr_name || 'HR'}${m.job_title ? ' · ' + m.job_title : ''}\n${m.content || ''}${m.reason ? '\n升级原因：' + m.reason : ''}`;
@@ -948,7 +1037,7 @@ function renderPending(s){
           <button class="btn ghost sm" type="button" data-handle="${Number(m.id)}">标记已处理</button>
         </div>
       </div>`;
-  }).join('') : `<div class="empty">${ICON.check}当前没有需要人工接管的消息</div>`;
+  }).join('') : `<div class="empty">${ICON.check}${all.length ? '该类型下没有待处理消息' : '当前没有需要人工接管的消息'}</div>`;
   setIfChanged($('pending'), html);
 }
 
@@ -991,7 +1080,13 @@ function renderJobs(){
   });
   if(jobSort === 'score') rows.sort((a, b) => (b.match_score ?? -1) - (a.match_score ?? -1));
   else if(jobSort === 'company') rows.sort((a, b) => String(a.company_name || '').localeCompare(String(b.company_name || ''), 'zh-CN'));
+  else if(jobSort === 'title') rows.sort((a, b) => String(a.job_title || '').localeCompare(String(b.job_title || ''), 'zh-CN'));
+  else if(jobSort === 'salary'){
+    const num = (v) => { const m = String(v || '').match(/(\d+(?:\.\d+)?)/g); return m ? parseFloat(m[m.length - 1]) : -1; };
+    rows.sort((a, b) => num(b.salary_range) - num(a.salary_range));
+  }
   else rows.sort((a, b) => String(b.created_at || '').localeCompare(String(a.created_at || '')));
+  if(sortAsc && jobSort !== 'time') rows.reverse();
 
   $('jobShown').textContent = '显示 ' + rows.length + ' / 已加载 ' + allJobs.length + (total > allJobs.length ? '（共 ' + total + '）' : '');
 
@@ -1023,19 +1118,31 @@ function renderJobs(){
     html += `
       <tr class="detail-row"><td colspan="7"><div class="detail-box">
         ${j.match_reason ? `<div class="detail-item"><div class="dl">匹配理由</div><div class="dv">${esc(j.match_reason)}</div></div>` : ''}
-        ${j.greeting_sent ? `<div class="detail-item"><div class="dl">已发送话术</div><div class="dv">${esc(j.greeting_sent)}</div></div>` : ''}
+        ${j.greeting_sent ? `<div class="detail-item">
+          <div class="dl-row"><div class="dl">已发送话术</div><button class="link-btn" type="button" data-copy-msg="${esc(j.greeting_sent)}">复制话术</button></div>
+          <div class="dv">${esc(j.greeting_sent)}</div></div>` : ''}
         ${j.fail_stage ? `<div class="detail-item"><div class="dl">失败诊断（累计 ${esc(j.fail_count || 1)} 次）</div><div class="dv" style="color:var(--danger)">${esc(j.fail_stage)} / ${esc(j.fail_code || '')}${j.fail_detail ? ' — ' + esc(j.fail_detail) : ''}</div></div>` : ''}
         <div class="detail-grid">
           <div class="detail-item"><div class="dl">岗位链接</div><div class="dv">${url ? `<a href="${esc(url)}" target="_blank" rel="noopener noreferrer">${esc(url)}</a>` : '<span class="muted">-</span>'}</div></div>
           <div class="detail-item"><div class="dl">HR 活跃状态</div><div class="dv">${esc(j.hr_active_status || '-')}</div></div>
         </div>
-        ${j.jd_text ? `<div class="detail-item"><div class="dl">JD 摘要</div><div class="dv jd">${esc(j.jd_text)}</div></div>` : ''}
+        ${j.jd_text ? `<div class="detail-item">
+          <div class="dl-row"><div class="dl">JD 摘要</div><button class="link-btn" type="button" data-copy-msg="${esc(j.jd_text)}">复制 JD</button></div>
+          <div class="dv jd">${esc(j.jd_text)}</div></div>` : ''}
       </div></td></tr>`;
     return html;
   }).join('');
 
+  const ths = [
+    ['company', '公司'], ['title', '岗位'], ['salary', '薪资'],
+    ['score', '匹配分'], [null, '状态'], ['time', '时间'], [null, ''],
+  ];
+  const thHtml = ths.map(([key, label]) => key
+    ? `<th data-sort="${key}" class="${jobSort === key ? 'sorted' : ''}${sortAsc ? ' asc' : ''}" title="点击切换排序方向">${label}</th>`
+    : `<th>${label}</th>`).join('');
+
   setIfChanged($('jobsTable'), `<div class="table-wrap"><table>
-    <thead><tr><th>公司</th><th>岗位</th><th>薪资</th><th>匹配分</th><th>状态</th><th>时间</th><th></th></tr></thead>
+    <thead><tr>${thHtml}</tr></thead>
     <tbody>${body}</tbody>
   </table></div>`);
 }
@@ -1067,14 +1174,17 @@ function levelClass(line){
 
 function paintLogs(){
   const box = $('logs');
+  const q = logQuery.trim().toLowerCase();
   const rows = lastLogsRaw.filter(line => {
+    if(q && !line.toLowerCase().includes(q)) return false;
     if(logFilter === 'all') return true;
     const lv = levelClass(line);
+    if(logFilter === 'err') return lv === 'err' || /Traceback|Exception/i.test(line);
     return lv === 'err' || lv === 'warn' || /Traceback|Exception/i.test(line);
   });
   const html = rows.length
     ? rows.map(line => `<div class="log-line ${levelClass(line)}">${esc(line)}</div>`).join('')
-    : `<div class="log-empty">${logFilter === 'all' ? '（暂无日志）' : '（没有警告或错误日志）'}</div>`;
+    : `<div class="log-empty">${q ? '（没有匹配的日志）' : (logFilter === 'all' ? '（暂无日志）' : '（没有匹配级别的日志）')}</div>`;
   if(box._html !== html){
     box._html = html;
     box.innerHTML = html;
@@ -1206,8 +1316,17 @@ $('jobChips').addEventListener('click', (e) => {
   renderJobs();
 });
 $('jobSearch').addEventListener('input', (e) => { jobQuery = e.target.value || ''; renderJobs(); });
-$('jobSort').addEventListener('change', (e) => { jobSort = e.target.value; renderJobs(); });
+$('jobSort').addEventListener('change', (e) => { jobSort = e.target.value; sortAsc = false; renderJobs(); });
 $('jobsTable').addEventListener('click', (e) => {
+  const th = e.target.closest('th[data-sort]');
+  if(th){
+    const key = th.dataset.sort;
+    if(jobSort === key){ sortAsc = !sortAsc; }
+    else { jobSort = key; sortAsc = false; }
+    $('jobSort').value = key;
+    renderJobs();
+    return;
+  }
   if(e.target.closest('a')) return;
   const tr = e.target.closest('tr.job-row');
   if(!tr) return;
@@ -1217,8 +1336,29 @@ $('jobsTable').addEventListener('click', (e) => {
   renderJobs();
 });
 
+// 待接管类型筛选
+$('pendingFilters').addEventListener('click', (e) => {
+  const chip = e.target.closest('[data-ptype]');
+  if(!chip) return;
+  pendingFilter = chip.dataset.ptype || '';
+  renderPending(stateData || {});
+});
+
+// 导出 CSV（按当前筛选状态）
+$('btnExport').onclick = () => {
+  const qs = jobFilter ? '?status=' + encodeURIComponent(jobFilter) : '';
+  const a = document.createElement('a');
+  a.href = '/api/jobs/export' + qs;
+  a.download = '';
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+  toast('正在导出' + (jobFilter ? STATUS_META[jobFilter]?.label || jobFilter : '全部') + '岗位');
+};
+
 // 日志筛选
 $('logFilter').addEventListener('change', (e) => { logFilter = e.target.value; paintLogs(); });
+$('logSearch').addEventListener('input', (e) => { logQuery = e.target.value || ''; paintLogs(); });
 $('logAutoScroll').addEventListener('change', (e) => {
   logAutoScroll = e.target.checked;
   if(logAutoScroll){ const box = $('logs'); box.scrollTop = box.scrollHeight; }
@@ -1241,8 +1381,30 @@ $('btnHandleAll').onclick = async () => {
   }
 };
 
-// 全局委托：复制命令 / 复制消息 / 标记已处理
+// 全局委托：验收确认 / 复制命令 / 复制消息 / 标记已处理
 document.addEventListener('click', async (e) => {
+  const reviewBtn = e.target.closest('[data-review]');
+  if(reviewBtn){
+    const action = reviewBtn.dataset.review;
+    const msg = action === 'confirm'
+      ? '确认话术气泡已送达？确认后状态机将继续投递（等价于 python main.py --continue）。'
+      : '确认话术未送达？将回滚该岗位状态并扣减今日投递计数（等价于 python main.py --continue --reject）。';
+    if(!confirm(msg)) return;
+    reviewBtn.disabled = true;
+    try{
+      await api('/api/review', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ action: action }),
+      });
+      toast(action === 'confirm' ? '已确认，状态机继续投递' : '已回滚，可重新运行');
+      await refresh();
+    }catch(err){
+      toast(err.message, true);
+      reviewBtn.disabled = false;
+    }
+    return;
+  }
   const copyBtn = e.target.closest('[data-copy]');
   if(copyBtn){
     const ok = await copyText(copyBtn.dataset.copy || '');
@@ -1267,6 +1429,26 @@ document.addEventListener('click', async (e) => {
       handleBtn.disabled = false;
       toast(err.message, true);
     }
+  }
+});
+
+// 键盘快捷键：R 刷新 · / 搜索 · T 主题 · Esc 清空/失焦
+document.addEventListener('keydown', (e) => {
+  const target = e.target;
+  const typing = target && target.matches && target.matches('input, textarea, select');
+  if(e.key === 'Escape'){
+    if(typing){ target.blur(); return; }
+    if(jobQuery){ jobQuery = ''; $('jobSearch').value = ''; renderJobs(); }
+    return;
+  }
+  if(typing || e.ctrlKey || e.metaKey || e.altKey) return;
+  if(e.key === '/'){
+    e.preventDefault();
+    $('jobSearch').focus();
+  }else if(e.key === 'r' || e.key === 'R'){
+    $('btnRefresh').click();
+  }else if(e.key === 't' || e.key === 'T'){
+    $('btnTheme').click();
   }
 });
 

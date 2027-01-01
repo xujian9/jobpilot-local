@@ -654,3 +654,29 @@ class Database:
                 (now_str(), today_str()),
             )
         return self.ensure_today()
+
+    def daily_trend(self, days: int = 7) -> list[dict[str, Any]]:
+        """近 N 天（按日期升序，含今天）的浏览/投递/回复趋势，缺失日期补 0。"""
+        days = max(1, min(int(days), 60))
+        today = datetime.now().date()
+        start = today - timedelta(days=days - 1)
+        rows = self._conn.execute(
+            "SELECT date, scanned_count, applied_count, replied_count, state "
+            "FROM daily_stats WHERE date >= ? ORDER BY date ASC",
+            (start.strftime("%Y-%m-%d"),),
+        ).fetchall()
+        by_date = {str(row["date"]): dict(row) for row in rows}
+        trend: list[dict[str, Any]] = []
+        for offset in range(days):
+            date = (start + timedelta(days=offset)).strftime("%Y-%m-%d")
+            row = by_date.get(date) or {}
+            trend.append(
+                {
+                    "date": date,
+                    "scanned": int(row.get("scanned_count") or 0),
+                    "applied": int(row.get("applied_count") or 0),
+                    "replied": int(row.get("replied_count") or 0),
+                    "state": row.get("state") or "idle",
+                }
+            )
+        return trend

@@ -11,14 +11,17 @@
 
 from __future__ import annotations
 
+import csv
+import io
 import subprocess
 import sys
 import time
+from datetime import datetime
 from pathlib import Path
 from typing import Any
 
 from fastapi import Depends, FastAPI, File, Form, HTTPException, UploadFile
-from fastapi.responses import HTMLResponse
+from fastapi.responses import HTMLResponse, Response
 from pydantic import BaseModel
 
 from storage.db import Database
@@ -65,11 +68,14 @@ def tail_logs(lines: int = 200) -> list[str]:
 class Runner:
     """以子进程方式运行 CLI 任务，避免面板与浏览器自动化互相阻塞。"""
 
-    MODES = {
-        "auto": ["--auto"],
-        "inbox": ["--inbox"],
-        "inbox_loop": ["--inbox", "--loop"],
-        "followup": ["--followup"],
+    # mode -> (CLI 参数, 是否需要 --limit)
+    MODES: dict[str, tuple[list[str], bool]] = {
+        "auto": (["--auto"], True),
+        "inbox": (["--inbox"], True),
+        "inbox_loop": (["--inbox", "--loop"], True),
+        "followup": (["--followup"], True),
+        "resume": (["--continue"], False),
+        "resume_reject": (["--continue", "--reject"], False),
     }
 
     def __init__(self) -> None:
@@ -81,13 +87,16 @@ class Runner:
     def running(self) -> bool:
         return self.proc is not None and self.proc.poll() is None
 
-    def start(self, mode: str, limit: int) -> dict[str, Any]:
+    def start(self, mode: str, limit: int | None = None) -> dict[str, Any]:
         if mode not in self.MODES:
             raise HTTPException(400, f"未知模式: {mode}")
         if self.running():
             raise HTTPException(409, f"已有任务在运行（{self.mode}），请先停止")
 
-        cmd = [sys.executable, "main.py", *self.MODES[mode], "--limit", str(int(limit))]
+        args, need_limit = self.MODES[mode]
+        cmd = [sys.executable, "main.py", *args]
+        if need_limit:
+            cmd += ["--limit", str(int(limit or 10))]
         log_dir = resolve(load_settings().get("logging", {}).get("dir", "./logs"))
         log_dir.mkdir(parents=True, exist_ok=True)
         with (log_dir / "runner.log").open("a", encoding="utf-8") as sink:
@@ -133,6 +142,10 @@ runner = Runner()
 class StartRequest(BaseModel):
     mode: str = "auto"
     limit: int | None = None
+
+
+class ReviewRequest(BaseModel):
+    action: str = "confirm"  # confirm = 确认话术已送达；reject = 未送达并回滚
 
 
 # ----------------------------------------------------------------------
@@ -185,6 +198,7 @@ def api_state(db: Database = Depends(get_db)) -> dict[str, Any]:
         "job_total": db.count_jobs(),
         "funnel": db.funnel_stats(),
         "greeting_stats": db.greeting_stats(),
+        "trend": db.daily_trend(7),
         "pending": db.list_pending(limit=50),
         "pending_count": db.count_pending(),
         "awaiting_review": stats.get("state") == "awaiting_review",
@@ -242,11 +256,58 @@ def api_init(resume: UploadFile = File(...), role: str = Form(...)) -> dict[str,
 def api_start(req: StartRequest) -> dict[str, Any]:
     settings = load_settings()
     web_cfg = settings.get("web", {})
+    if req.mode in {"resume", "resume_reject"}:
+        raise HTTPException(400, "验收恢复请使用 /api/review")
     if req.mode == "auto":
         limit = req.limit or int(web_cfg.get("auto_limit", 30))
     else:
         limit = req.limit or int(web_cfg.get("inbox_limit", 10))
     return runner.start(req.mode, limit)
+
+
+@app.post("/api/review")
+def api_review(req: ReviewRequest, db: Database = Depends(get_db)) -> dict[str, Any]:
+    """首次真实投递的人工验收闸门：确认送达继续 / 未送达回滚（等价于 --continue [--reject]）。"""
+    action = (req.action or "confirm").strip().lower()
+    if action not in {"confirm", "reject"}:
+        raise HTTPException(400, "action 只能是 confirm 或 reject")
+    stats = db.ensure_today()
+    if stats.get("state") != "awaiting_review":
+        raise HTTPException(409, "当前没有待验收的投递")
+    mode = "resume" if action == "confirm" else "resume_reject"
+    return runner.start(mode)
+
+
+@app.get("/api/jobs/export")
+def api_jobs_export(status: str | None = None, db: Database = Depends(get_db)) -> Response:
+    """导出岗位库为 CSV（带 BOM，Excel 直接打开不乱码）。"""
+    if status and status not in JOB_STATUSES:
+        raise HTTPException(400, f"未知状态: {status}")
+    fields = [
+        "job_id", "company_name", "job_title", "salary_range", "status", "match_score",
+        "greeting_variant", "applied_at", "followed_up_at", "created_at", "detail_url",
+        "match_reason", "greeting_sent",
+    ]
+    buf = io.StringIO()
+    buf.write("\ufeff")
+    writer = csv.DictWriter(buf, fieldnames=fields, extrasaction="ignore")
+    writer.writeheader()
+    for job in db.list_jobs(status=status, limit=2000):
+        row: dict[str, Any] = {}
+        for key in fields:
+            value = job.get(key)
+            text = "" if value is None else str(value)
+            # 防 CSV 公式注入：以 = + - @ 开头的单元格前置单引号
+            if text[:1] in {"=", "+", "-", "@"}:
+                text = "'" + text
+            row[key] = text
+        writer.writerow(row)
+    filename = f"jobpilot_jobs_{datetime.now().strftime('%Y%m%d_%H%M%S')}.csv"
+    return Response(
+        content=buf.getvalue(),
+        media_type="text/csv; charset=utf-8",
+        headers={"Content-Disposition": f'attachment; filename="{filename}"'},
+    )
 
 
 @app.post("/api/stop")
