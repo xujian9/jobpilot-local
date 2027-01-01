@@ -390,6 +390,31 @@ tr.detail-row td{padding:0 12px 14px;background:var(--surface-2)}
 .fail-main{min-width:0}
 .fail-msg{font-size:12.5px;word-break:break-word;line-height:1.55}
 .fail-meta{font-size:11.5px;color:var(--muted);margin-top:2px;word-break:break-word}
+.fail-shot{margin-left:6px;font-size:11.5px;color:var(--brand);text-decoration:none;border-bottom:1px dashed var(--brand-line);white-space:nowrap}
+.fail-shot:hover{border-bottom-style:solid}
+
+/* ---------- 系统体检 ---------- */
+.doctor-list{display:grid;grid-template-columns:1fr 1fr;gap:10px}
+@media(max-width:860px){.doctor-list{grid-template-columns:1fr}}
+.doc-item{border:1px solid var(--border);border-radius:10px;padding:10px 12px;background:var(--surface-2)}
+.doc-item.warn{border-color:var(--warn-line);background:var(--warn-bg)}
+.doc-item.fail{border-color:var(--danger-line);background:var(--danger-bg)}
+.doc-top{display:flex;align-items:center;gap:7px;font-size:13px;font-weight:650}
+.doc-top svg{width:15px;height:15px;flex:none}
+.doc-item.warn .doc-top svg{color:var(--warn)}
+.doc-item.fail .doc-top svg{color:var(--danger)}
+.doc-item.pass .doc-top svg{color:var(--ok)}
+.doc-msg{font-size:12.5px;color:var(--text-2);margin-top:5px;line-height:1.55;word-break:break-word}
+.doc-hint{font-size:12px;color:var(--muted);margin-top:4px;line-height:1.5;word-break:break-word}
+
+/* ---------- 人工闸门审计 ---------- */
+.audit-item{display:flex;gap:8px;align-items:flex-start;padding:9px 0;border-bottom:1px dashed var(--border);font-size:12.5px}
+.audit-item:first-child{padding-top:2px}
+.audit-item:last-child{border-bottom:0;padding-bottom:0}
+.audit-item .at{color:var(--muted);font-size:11.5px;white-space:nowrap;margin-left:auto;flex:none}
+.audit-main{min-width:0;flex:1}
+.audit-company{font-weight:600;word-break:break-word}
+.audit-note{font-size:11.5px;color:var(--muted);margin-top:2px;word-break:break-word;line-height:1.5}
 
 /* ---------- 日志 ---------- */
 .log-toolbar{display:flex;gap:10px;align-items:center;flex-wrap:wrap;margin-left:auto;font-size:12px;color:var(--muted)}
@@ -451,6 +476,7 @@ tr.detail-row td{padding:0 12px 14px;background:var(--surface-2)}
     </div>
     <div class="top-actions">
       <span id="updatedAt" class="updated"></span>
+      <button id="btnDoctor" class="btn ghost sm" type="button" title="环境与配置自检">体检</button>
       <button id="btnTheme" class="icon-btn" type="button" title="切换明暗主题" aria-label="切换明暗主题">
         <svg class="i-moon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M21 12.8A9 9 0 1 1 11.2 3a7 7 0 0 0 9.8 9.8Z"/></svg>
         <svg class="i-sun" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="4"/><path d="M12 2v2M12 20v2M4.9 4.9l1.4 1.4M17.7 17.7l1.4 1.4M2 12h2M20 12h2M4.9 19.1l1.4-1.4M17.7 6.3l1.4-1.4"/></svg>
@@ -464,6 +490,16 @@ tr.detail-row td{padding:0 12px 14px;background:var(--surface-2)}
 
 <main class="wrap">
   <div id="bannerArea"></div>
+
+  <section class="card" id="doctorCard" style="display:none" aria-label="系统体检">
+    <div class="card-head">
+      <h2>系统体检</h2>
+      <span id="doctorSummary" class="hint"></span>
+      <span class="spacer"></span>
+      <button id="btnDoctorClose" class="btn ghost sm" type="button">收起</button>
+    </div>
+    <div id="doctorBody" class="doctor-list"></div>
+  </section>
 
   <section class="card overview" aria-label="今日概览">
     <div class="kpis" id="kpis"></div>
@@ -562,6 +598,10 @@ tr.detail-row td{padding:0 12px 14px;background:var(--surface-2)}
         <div class="card-head"><h2>投递失败诊断</h2><span id="failureCount" class="pill">0</span><span class="hint">最近 10 条</span></div>
         <div id="failures"></div>
       </section>
+      <section class="card">
+        <div class="card-head"><h2>人工闸门审计</h2><span id="auditCount" class="pill">0</span><span class="hint">最近 20 条</span></div>
+        <div id="audit"></div>
+      </section>
     </div>
   </div>
 
@@ -614,8 +654,9 @@ const FUNNEL = [
   ['skipped', '已淘汰', '--st-skipped'],
 ];
 const STATE_LABELS = { idle: '空闲', running: '运行中', awaiting_review: '待验收', awaiting_approval: '待审批', captcha_paused: '验证码挂起', captcha_frozen: '验证码冻结', quota_reached: '配额已满' };
-const MODE_LABELS = { auto: '巡航投递', inbox: '处理收件箱', inbox_loop: '持续托管收件箱', followup: '自动跟进', resume: '验收通过·继续投递', resume_reject: '验收未送达·回滚' };
+const MODE_LABELS = { auto: '巡航投递', inbox: '处理收件箱', inbox_loop: '持续托管收件箱', followup: '自动跟进', resume: '验收通过·继续投递', resume_reject: '验收未送达·回滚', resume_skip: '审批跳过·不投递' };
 const ESCALATE_LABELS = { interview: '面试邀请', salary: '薪资沟通', tech_deep: '技术深问', contact: '联系方式', other: '其他' };
+const AUDIT_LABELS = { approve: '放行投递', skip: '跳过岗位', confirm: '验收通过', reject: '验收回滚' };
 
 const ICON = {
   eye: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M2 12s3.6-7 10-7 10 7 10 7-3.6 7-10 7S2 12 2 12Z"/><circle cx="12" cy="12" r="3"/></svg>',
@@ -1060,15 +1101,39 @@ function renderPending(s){
 function renderFailures(s){
   const list = s.recent_failures || [];
   $('failureCount').textContent = list.length;
+  const shotLink = (name) => name
+    ? `<a class="fail-shot" href="/api/screenshot/${encodeURIComponent(name)}" target="_blank" rel="noopener noreferrer">查看截图</a>`
+    : '';
   const html = list.length ? list.map(f => `
     <div class="fail-item">
       <span class="fail-code">${esc(f.stage || '?')}/${esc(f.code || '?')}</span>
       <div class="fail-main">
         <div class="fail-msg">${esc(f.message || '-')}</div>
-        <div class="fail-meta">${esc(f.company_name || f.job_id || '未知岗位')} · ${esc(shortTime(f.created_at))}${f.detail ? ' · ' + esc(String(f.detail).slice(0, 80)) : ''}</div>
+        <div class="fail-meta">${esc(f.company_name || f.job_id || '未知岗位')} · ${esc(shortTime(f.created_at))}${f.detail ? ' · ' + esc(String(f.detail).slice(0, 80)) : ''}${shotLink(f.screenshot)}</div>
       </div>
     </div>`).join('') : `<div class="empty">${ICON.check}暂无投递失败记录</div>`;
   setIfChanged($('failures'), html);
+}
+
+function renderAudit(s){
+  const list = s.audit || [];
+  $('auditCount').textContent = list.length;
+  const html = list.length ? list.map(a => {
+    const label = AUDIT_LABELS[a.action] || a.action || '-';
+    const cls = (a.action === 'skip' || a.action === 'reject') ? 'warn' : 'applied';
+    const greeting = String(a.greeting || '');
+    const gSnippet = greeting ? ' · 话术：' + esc(greeting.slice(0, 36)) + (greeting.length > 36 ? '…' : '') : '';
+    return `
+      <div class="audit-item">
+        <span class="pill ${cls}">${esc(label)}</span>
+        <div class="audit-main">
+          <div class="audit-company">${esc(a.company_name || '-')}${a.job_title ? ' · ' + esc(a.job_title) : ''}</div>
+          <div class="audit-note">来源 ${esc(a.actor || '-')}${a.note ? ' · ' + esc(a.note) : ''}${gSnippet}</div>
+        </div>
+        <span class="at">${esc(shortTime(a.created_at))}</span>
+      </div>`;
+  }).join('') : `<div class="empty">${ICON.check}暂无人工闸门操作记录</div>`;
+  setIfChanged($('audit'), html);
 }
 
 // ---------------- 岗位库 ----------------
@@ -1137,7 +1202,7 @@ function renderJobs(){
         ${j.greeting_sent ? `<div class="detail-item">
           <div class="dl-row"><div class="dl">已发送话术</div><button class="link-btn" type="button" data-copy-msg="${esc(j.greeting_sent)}">复制话术</button></div>
           <div class="dv">${esc(j.greeting_sent)}</div></div>` : ''}
-        ${j.fail_stage ? `<div class="detail-item"><div class="dl">失败诊断（累计 ${esc(j.fail_count || 1)} 次）</div><div class="dv" style="color:var(--danger)">${esc(j.fail_stage)} / ${esc(j.fail_code || '')}${j.fail_detail ? ' — ' + esc(j.fail_detail) : ''}</div></div>` : ''}
+        ${j.fail_stage ? `<div class="detail-item"><div class="dl">失败诊断（累计 ${esc(j.fail_count || 1)} 次）</div><div class="dv" style="color:var(--danger)">${esc(j.fail_stage)} / ${esc(j.fail_code || '')}${j.fail_detail ? ' — ' + esc(j.fail_detail) : ''}${j.fail_screenshot ? `<a class="fail-shot" href="/api/screenshot/${encodeURIComponent(j.fail_screenshot)}" target="_blank" rel="noopener noreferrer">查看截图</a>` : ''}</div></div>` : ''}
         <div class="detail-grid">
           <div class="detail-item"><div class="dl">岗位链接</div><div class="dv">${url ? `<a href="${esc(url)}" target="_blank" rel="noopener noreferrer">${esc(url)}</a>` : '<span class="muted">-</span>'}</div></div>
           <div class="detail-item"><div class="dl">HR 活跃状态</div><div class="dv">${esc(j.hr_active_status || '-')}</div></div>
@@ -1231,6 +1296,7 @@ async function refresh(){
     renderProfile(s);
     renderPending(s);
     renderFailures(s);
+    renderAudit(s);
     renderLogs(s.logs || []);
     renderJobs();
   }catch(e){
@@ -1281,6 +1347,37 @@ $('btnTheme').onclick = () => {
   document.documentElement.dataset.theme = next;
   try{ localStorage.setItem('jp_theme', next); }catch(e){}
 };
+
+// 系统体检
+function renderDoctor(r){
+  $('doctorCard').style.display = '';
+  const sm = r.summary || {};
+  $('doctorSummary').textContent = `${r.ok ? '全部通过' : '存在问题'} · 通过 ${sm.pass || 0} · 警告 ${sm.warn || 0} · 失败 ${sm.fail || 0} · ${r.checked_at || ''}`;
+  const html = (r.checks || []).map(c => {
+    const cls = c.status || 'pass';
+    const icon = cls === 'pass' ? ICON.check : ICON.alert;
+    return `
+      <div class="doc-item ${esc(cls)}">
+        <div class="doc-top">${icon}<span>${esc(c.name || '')}</span></div>
+        <div class="doc-msg">${esc(c.message || '')}</div>
+        ${c.hint ? `<div class="doc-hint">建议：${esc(c.hint)}</div>` : ''}
+      </div>`;
+  }).join('');
+  setIfChanged($('doctorBody'), html);
+}
+$('btnDoctor').onclick = async () => {
+  const btn = $('btnDoctor');
+  btn.disabled = true;
+  btn.textContent = '体检中…';
+  try{
+    const r = await api('/api/doctor');
+    renderDoctor(r);
+    toast(r.ok ? '体检完成：全部通过' : '体检发现问题，请查看报告', !r.ok);
+    $('doctorCard').scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+  }catch(e){ toast(e.message, true); }
+  finally{ btn.disabled = false; btn.textContent = '体检'; }
+};
+$('btnDoctorClose').onclick = () => { $('doctorCard').style.display = 'none'; };
 
 // 上传
 const drop = $('drop');

@@ -23,6 +23,12 @@ from loguru import logger
 from browser.driver import BrowserDriver, CaptchaDetectedError
 from browser.platform_base import PlatformBase
 from storage.db import Database
+from utils.screenshots import (
+    cleanup_old_screenshots,
+    failure_screenshot_name,
+    screenshot_dir,
+    screenshot_keep_days,
+)
 
 
 class ApplyError(RuntimeError):
@@ -427,6 +433,55 @@ class PlatformAdapter(PlatformBase):
 
         logger.success(f"已向 {job.get('company_name')} / {job.get('job_title')} 发送打招呼语")
         return True
+
+    # ------------------------------------------------------------------
+    # 失败留痕：截图当前活动标签页（投递/发消息失败时由状态机调用）
+    # ------------------------------------------------------------------
+    def _active_tab(self):
+        """当前最可能承载失败现场的标签页（聊天页 > 详情页 > 最新标签页）。"""
+        candidates = [self.chat_tab, self.detail_tab]
+        try:
+            if self.driver.browser is not None:
+                candidates.append(self.driver.browser.latest_tab)
+        except Exception:  # noqa: BLE001
+            pass
+        for tab in candidates:
+            if tab is None:
+                continue
+            try:
+                if getattr(tab, "tab_id", None):
+                    return tab
+            except Exception:  # noqa: BLE001
+                continue
+        return None
+
+    def capture_failure_screenshot(self, job: dict[str, Any], stage: str) -> str:
+        """失败留痕：截当前标签页存到 logs/screenshots，返回文件名（不含目录）；失败返回空串。
+
+        任何异常都被吞掉并记日志——截图只是辅助诊断，不能影响主流程。
+        """
+        settings = self.driver.settings
+        directory = screenshot_dir(settings)
+        name = failure_screenshot_name(job, stage)
+        target = directory / name
+        try:
+            directory.mkdir(parents=True, exist_ok=True)
+            tab = self._active_tab()
+            if tab is None:
+                return ""
+            try:
+                tab.get_screenshot(path=str(directory), name=name)
+            except (AttributeError, TypeError):
+                tab.screenshot(str(target))
+            cleanup_old_screenshots(directory, screenshot_keep_days(settings))
+            if target.exists():
+                logger.info(f"失败现场截图已保存：{target}")
+                return target.name
+            logger.warning(f"失败现场截图未生成文件：{target}")
+            return ""
+        except Exception as exc:  # noqa: BLE001 - 截图失败不影响主流程
+            logger.warning(f"失败现场截图保存失败（忽略）：{exc}")
+            return ""
 
     # ------------------------------------------------------------------
     # 聊天页通用：等待会话就绪 / 输入并发送 / 校验消息真的发出

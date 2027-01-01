@@ -14,6 +14,7 @@ Phase 4：
   python main.py --inbox --loop         # 持续轮询未读消息
   python main.py --web                  # 本地面板：http://127.0.0.1:8765
   python main.py --status               # 查看画像与今日战报
+  python main.py --doctor               # 环境与配置自检（配置/LLM/画像/登录/浏览器/选择器/数据库/护栏）
 """
 
 from __future__ import annotations
@@ -320,12 +321,13 @@ def cmd_auto(args: argparse.Namespace, resume: bool = False) -> int:
             if not adapter.ensure_login(wait_seconds=args.login_wait):
                 return 1
             if resume:
+                actor = str(getattr(args, "actor", "cli") or "cli")
                 if getattr(args, "reject", False):
-                    payload = {"action": "reject"}
+                    payload = {"action": "reject", "actor": actor}
                 elif getattr(args, "skip", False):
-                    payload = {"action": "skip"}
+                    payload = {"action": "skip", "actor": actor}
                 else:
-                    payload = {"action": "continue"}
+                    payload = {"action": "continue", "actor": actor}
                 result = workflow.run(thread_id, resume=True, resume_payload=payload)
             else:
                 keywords = args.keywords or profile_row["keywords"]
@@ -466,6 +468,12 @@ INTENT_LABELS = {
     "routine_qa": "常规问答",
     "escalate": "升级人工",
     "reject": "明确拒绝",
+}
+AUDIT_LABELS = {
+    "approve": "放行投递",
+    "skip": "跳过岗位",
+    "confirm": "验收通过",
+    "reject": "验收回滚",
 }
 ACTION_LABELS = {
     "dry_run": "演习（未发送）",
@@ -650,9 +658,19 @@ def cmd_status(_: argparse.Namespace) -> int:
     if failures:
         print("\n=== 最近投递失败（诊断） ===")
         for f in failures:
+            shot = f" | 截图 {f.get('screenshot')}" if f.get("screenshot") else ""
             print(
                 f"  · {f.get('company_name') or '-'} | [{f.get('stage')}/{f.get('code')}] "
-                f"{(f.get('message') or '')[:50]} | {f.get('created_at')}"
+                f"{(f.get('message') or '')[:50]} | {f.get('created_at')}{shot}"
+            )
+
+    audits = db.list_audit(limit=5)
+    if audits:
+        print("\n=== 人工闸门审计（最近 5 条） ===")
+        for a in audits:
+            print(
+                f"  · {a.get('created_at')} | {AUDIT_LABELS.get(a.get('action'), a.get('action'))} | "
+                f"{a.get('company_name') or '-'} / {a.get('job_title') or '-'} | 来源 {a.get('actor') or '-'}"
             )
 
     print("\n=== 收件箱 ===")
@@ -663,6 +681,14 @@ def cmd_status(_: argparse.Namespace) -> int:
             f"{(msg.get('content') or '')[:40]}"
         )
     return 0
+
+
+def cmd_doctor(_: argparse.Namespace) -> int:
+    from core.doctor import format_report, run_doctor
+
+    report = run_doctor(probe_llm=True)
+    print(format_report(report))
+    return 0 if report["ok"] else 1
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -694,6 +720,8 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--port", type=int, help="面板端口（默认取配置 web.port）")
     parser.add_argument("--thread", type=str, help="状态机线程 ID（默认取配置 workflow.thread_id）")
     parser.add_argument("--status", action="store_true", help="查看画像与今日战报")
+    parser.add_argument("--doctor", action="store_true", help="环境与配置自检（配置/LLM/画像/登录/浏览器/选择器/数据库/护栏）")
+    parser.add_argument("--actor", type=str, default="cli", help=argparse.SUPPRESS)  # 审计来源标记（cli/web）
     parser.add_argument("--resume", type=str, help="简历 PDF 路径（配合 --init）")
     parser.add_argument("--role", type=str, help="目标职业（配合 --init）")
     parser.add_argument("--limit", type=int, default=10, help="本次处理的岗位数上限（默认 10）")
@@ -729,6 +757,8 @@ def _dispatch(parser: argparse.ArgumentParser, args: argparse.Namespace) -> int:
         return cmd_match(args)
     if args.status:
         return cmd_status(args)
+    if args.doctor:
+        return cmd_doctor(args)
 
     parser.print_help()
     return 0

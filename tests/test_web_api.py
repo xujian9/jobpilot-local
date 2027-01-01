@@ -122,3 +122,34 @@ class TestJobs:
         jobs = client.get("/api/jobs?status=scanned").json()["jobs"]
         assert jobs == []
         assert client.get("/api/jobs?status=haha").status_code == 400
+
+
+class TestDoctor:
+    def test_doctor_endpoint(self, client):
+        r = client.get("/api/doctor?probe=false")
+        assert r.status_code == 200
+        body = r.json()
+        assert "checks" in body and "summary" in body and "ok" in body
+        names = [c["name"] for c in body["checks"]]
+        assert "配置" in names and "数据库" in names
+
+
+class TestScreenshot:
+    def test_missing_404(self, client):
+        assert client.get("/api/screenshot/nope.png").status_code == 404
+
+    def test_reject_traversal(self, client):
+        # 编码斜杠会被路由拦掉（404）或命中文件名校验（400），都不能读到目录外文件
+        assert client.get("/api/screenshot/a%2Fb.png").status_code in (400, 404)
+        assert client.get("/api/screenshot/..%2F..%2Fsettings.yaml").status_code in (400, 404)
+
+    def test_serve_file(self, client, tmp_path, monkeypatch):
+        import web.app as web_app
+
+        shots = tmp_path / "shots"
+        shots.mkdir()
+        (shots / "x.png").write_bytes(b"\x89PNG\r\n\x1a\nfake")
+        monkeypatch.setattr(web_app, "screenshot_dir", lambda settings: shots)
+        r = client.get("/api/screenshot/x.png")
+        assert r.status_code == 200
+        assert r.headers["content-type"].startswith("image/png")

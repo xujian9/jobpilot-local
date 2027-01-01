@@ -293,3 +293,5 @@ logging:
   dir: "./logs"
   rotation: "10 MB"
   retention: "14 days"
+  screenshot_dir: "./logs/screenshots"   # 投递失败现场截图目录
+  screenshot_keep_days: 7                # 截图保留天数（超期自动清理）

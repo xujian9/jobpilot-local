@@ -22,11 +22,12 @@ from pathlib import Path
 from typing import Any
 
 from fastapi import Depends, FastAPI, File, Form, HTTPException, UploadFile
-from fastapi.responses import HTMLResponse, Response
+from fastapi.responses import FileResponse, HTMLResponse, Response
 from pydantic import BaseModel
 
 from storage.db import Database
 from utils.config import ROOT_DIR, load_settings, resolve, setup_logging
+from utils.screenshots import screenshot_dir
 
 MAX_UPLOAD_BYTES = 20 * 1024 * 1024
 JOB_STATUSES = ("scanned", "skipped", "dry_run", "applied", "apply_failed", "replied", "interview", "rejected")
@@ -85,9 +86,9 @@ class Runner:
         "inbox": (["--inbox"], True),
         "inbox_loop": (["--inbox", "--loop"], True),
         "followup": (["--followup"], True),
-        "resume": (["--continue"], False),
-        "resume_reject": (["--continue", "--reject"], False),
-        "resume_skip": (["--continue", "--skip"], False),
+        "resume": (["--continue", "--actor", "web"], False),
+        "resume_reject": (["--continue", "--reject", "--actor", "web"], False),
+        "resume_skip": (["--continue", "--skip", "--actor", "web"], False),
     }
 
     def __init__(self) -> None:
@@ -218,6 +219,7 @@ def api_state(db: Database = Depends(get_db)) -> dict[str, Any]:
         "pending_approval": _safe_json(db.get_flag("pending_approval")),
         "first_apply_reviewed": db.get_flag("first_apply_reviewed") == "1",
         "recent_failures": db.list_apply_failures(limit=10),
+        "audit": db.list_audit(limit=20),
         "runner": runner.status(),
         "logs": tail_logs(int(web_cfg.get("log_lines", 200))),
         "defaults": {
@@ -325,6 +327,25 @@ def api_jobs_export(status: str | None = None, db: Database = Depends(get_db)) -
         media_type="text/csv; charset=utf-8",
         headers={"Content-Disposition": f'attachment; filename="{filename}"'},
     )
+
+
+@app.get("/api/doctor")
+def api_doctor(probe: bool = True, db: Database = Depends(get_db)) -> dict[str, Any]:
+    """环境与配置自检（面板「体检」）。probe=false 时跳过大模型连通性探测。"""
+    from core.doctor import run_doctor
+
+    return run_doctor(db=db, probe_llm=probe)
+
+
+@app.get("/api/screenshot/{name}")
+def api_screenshot(name: str) -> FileResponse:
+    """查看投递失败现场截图（只允许 logs/screenshots 下的纯文件名，防目录穿越）。"""
+    if not name or name in {".", ".."} or Path(name).name != name:
+        raise HTTPException(400, "非法文件名")
+    path = screenshot_dir(load_settings()) / name
+    if not path.is_file():
+        raise HTTPException(404, "截图不存在（可能已过清理期）")
+    return FileResponse(path, media_type="image/png")
 
 
 @app.post("/api/stop")

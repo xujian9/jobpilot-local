@@ -131,3 +131,37 @@ class TestDailyTrend:
     def test_days_clamped(self, db):
         assert len(db.daily_trend(100)) == 60
         assert len(db.daily_trend(0)) == 1
+
+
+class TestAudit:
+    def test_add_and_list(self, db):
+        db.add_audit("approve", "j1", "A公司", "后端", "你好", "web", "投递前人工放行")
+        db.add_audit("reject", "j2", "B公司", "前端", "hi", "cli", "验收未通过")
+        rows = db.list_audit()
+        assert [r["action"] for r in rows] == ["reject", "approve"]  # 新的在前
+        assert rows[1]["company_name"] == "A公司" and rows[1]["actor"] == "web"
+        assert rows[1]["greeting"] == "你好"
+        assert len(db.list_audit(limit=1)) == 1
+
+    def test_audit_table_exists_in_migration(self, db):
+        tables = {r[0] for r in db._conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+        assert "audit_log" in tables
+
+
+class TestFailureScreenshot:
+    def test_record_with_screenshot(self, db):
+        seed_job(db, "jf")
+        fid = db.record_apply_failure(
+            "jf", "find_chat_button", "button_missing", "找不到按钮", screenshot="20260101_A_btn.png"
+        )
+        rows = db.list_apply_failures(job_id="jf")
+        assert rows[0]["id"] == fid and rows[0]["screenshot"] == "20260101_A_btn.png"
+        job = db._conn.execute("SELECT fail_screenshot FROM applied_jobs WHERE job_id='jf'").fetchone()
+        assert job["fail_screenshot"] == "20260101_A_btn.png"
+
+    def test_empty_screenshot_keeps_previous(self, db):
+        seed_job(db, "jg")
+        db.record_apply_failure("jg", "s1", "c1", "m", screenshot="a.png")
+        db.record_apply_failure("jg", "s2", "c2", "m")
+        job = db._conn.execute("SELECT fail_screenshot FROM applied_jobs WHERE job_id='jg'").fetchone()
+        assert job["fail_screenshot"] == "a.png"

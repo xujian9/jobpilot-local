@@ -206,18 +206,37 @@ class PilotWorkflow:
         self.db.set_flag("pending_approval", json.dumps(self._approval_payload(job), ensure_ascii=False))
         decision = interrupt(self._approval_payload(job))
         action = decision.get("action") if isinstance(decision, dict) else "approve"
+        actor = str(decision.get("actor") or "cli") if isinstance(decision, dict) else "cli"
         self.db.set_flag("pending_approval", "")
 
         if action in ("continue", "approve"):
             if self.apply_approval == "once":
                 self.db.set_flag("apply_approvals_done", "1")
+            self.db.add_audit(
+                "approve", job_id, job.get("company_name"), job.get("job_title"),
+                job.get("greeting", ""), actor, note="投递前人工放行",
+            )
             logger.success(f"人工放行 {job_id}，继续投递")
             return {"current_approval": "approved"}
 
         msg = "投递前人工审批未放行"
         self.db.update_job(job_id, status="skipped", match_reason=msg)
+        self.db.add_audit(
+            "skip", job_id, job.get("company_name"), job.get("job_title"),
+            job.get("greeting", ""), actor, note="投递前人工审批跳过",
+        )
         logger.warning(f"人工审批跳过 {job_id}：{msg}")
         return {"current_approval": "skipped", "note": msg}
+
+    def _capture_screenshot(self, job: dict[str, Any], stage: str) -> str:
+        """失败留痕：截图失败现场，返回文件名；适配器不支持或截图失败返回空串。"""
+        try:
+            capture = getattr(self.adapter, "capture_failure_screenshot", None)
+            if not callable(capture):
+                return ""
+            return str(capture(job, stage) or "")
+        except Exception:  # noqa: BLE001 - 留痕失败不影响主流程
+            return ""
 
     def _apply(self, state: PilotState) -> dict[str, Any]:
         job = state.get("current") or {}
@@ -237,9 +256,11 @@ class PilotWorkflow:
             stage = getattr(exc, "stage", "") or "unknown"
             code = getattr(exc, "code", "") or "apply_error"
             detail = getattr(exc, "detail", "") or ""
+            shot = self._capture_screenshot(job, stage)
             logger.warning(f"投递失败，跳过 {job_id}：[{stage}/{code}] {exc}")
             self.db.record_apply_failure(
-                job_id, stage, code, str(exc), detail, company_name=job.get("company_name")
+                job_id, stage, code, str(exc), detail,
+                company_name=job.get("company_name"), screenshot=shot,
             )
             self.db.update_job(
                 job_id, status="apply_failed", match_reason=f"投递失败[{stage}/{code}]：{exc}"
@@ -247,12 +268,14 @@ class PilotWorkflow:
             return {"current_decision": "apply_failed"}
         except Exception as exc:  # noqa: BLE001 - 未知异常同样落库诊断，不中断整批
             logger.exception(f"投递异常，跳过 {job_id}: {exc}")
+            shot = self._capture_screenshot(job, "unexpected")
             self.db.record_apply_failure(
                 job_id,
                 "unexpected",
                 type(exc).__name__,
                 str(exc),
                 company_name=job.get("company_name"),
+                screenshot=shot,
             )
             self.db.update_job(
                 job_id, status="apply_failed", match_reason=f"投递异常[{type(exc).__name__}]：{exc}"
@@ -292,15 +315,25 @@ class PilotWorkflow:
             }
         )
         action = decision.get("action") if isinstance(decision, dict) else "continue"
+        actor = str(decision.get("actor") or "cli") if isinstance(decision, dict) else "cli"
         if action == "reject":
             msg = "首次投递人工验收未通过：话术未确认送达"
             self.db.record_apply_failure(job_id, "manual_review", "rejected", msg)
             self.db.update_job(job_id, status="apply_failed", match_reason=msg)
             self.db.bump("applied_count", -1)
+            self.db.add_audit(
+                "reject", job_id, job.get("company_name"), job.get("job_title"),
+                job.get("greeting", ""), actor,
+                note="首次投递验收未通过，回滚状态并扣减今日投递计数",
+            )
             logger.warning(f"首次投递验收未通过，已回滚 {job_id} 的状态并扣减今日投递计数")
             return {"applied": max(0, int(state.get("applied", 0)) - 1), "note": msg}
 
         self.db.set_flag("first_apply_reviewed", "1")
+        self.db.add_audit(
+            "confirm", job_id, job.get("company_name"), job.get("job_title"),
+            job.get("greeting", ""), actor, note="首次投递验收通过",
+        )
         logger.success("首次投递人工验收通过，后续投递不再暂停")
         return {}
 

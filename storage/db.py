@@ -87,10 +87,26 @@ CREATE TABLE IF NOT EXISTS apply_failures (
     code         TEXT,
     message      TEXT,
     detail       TEXT,
+    screenshot   TEXT,               -- 失败现场截图文件名（logs/screenshots 下），无则为空
     created_at   DATETIME
 );
 
 CREATE INDEX IF NOT EXISTS idx_fail_job ON apply_failures(job_id, id);
+
+-- 人工闸门审计：审批放行/跳过、首次投递验收确认/回滚都留痕
+CREATE TABLE IF NOT EXISTS audit_log (
+    id           INTEGER PRIMARY KEY AUTOINCREMENT,
+    action       TEXT NOT NULL,      -- approve / skip / confirm / reject
+    job_id       TEXT,
+    company_name TEXT,
+    job_title    TEXT,
+    greeting     TEXT,               -- 当时的话术快照
+    actor        TEXT,               -- 操作来源：web / cli
+    note         TEXT,
+    created_at   DATETIME
+);
+
+CREATE INDEX IF NOT EXISTS idx_audit_created ON audit_log(id);
 
 -- 通用键值标记（例如 first_apply_reviewed：首次真实投递是否已通过人工验收）
 CREATE TABLE IF NOT EXISTS app_flags (
@@ -142,9 +158,14 @@ class Database:
             ("applied_at", "DATETIME"),
             ("followed_up_at", "DATETIME"),
             ("greeting_variant", "TEXT"),
+            ("fail_screenshot", "TEXT"),
         ):
             if col not in cols:
                 self._conn.execute(f"ALTER TABLE applied_jobs ADD COLUMN {col} {ddl}")
+        # 轻量迁移：失败诊断截图字段
+        fail_cols = {row[1] for row in self._conn.execute("PRAGMA table_info(apply_failures)")}
+        if "screenshot" not in fail_cols:
+            self._conn.execute("ALTER TABLE apply_failures ADD COLUMN screenshot TEXT")
         # 轻量迁移：频率护栏字段（每日轮次 / 轮间冷却 / 验证码当日冻结）
         daily_cols = {row[1] for row in self._conn.execute("PRAGMA table_info(daily_stats)")}
         for col, ddl in (
@@ -279,8 +300,8 @@ class Database:
         allowed = {
             "detail_url", "company_name", "job_title", "salary_range", "hr_active_status",
             "jd_text", "match_score", "match_reason", "greeting_sent", "status",
-            "fail_stage", "fail_code", "fail_detail", "applied_at", "followed_up_at",
-            "greeting_variant",
+            "fail_stage", "fail_code", "fail_detail", "fail_screenshot",
+            "applied_at", "followed_up_at", "greeting_variant",
         }
         bad = set(fields) - allowed
         if bad:
@@ -452,16 +473,17 @@ class Database:
         message: str,
         detail: str = "",
         company_name: str | None = None,
+        screenshot: str = "",
     ) -> int:
         """记录一次投递失败（卡在哪一步），并累加该岗位的失败次数。返回记录 id。"""
         with self._tx() as cur:
             cur.execute(
                 """
                 INSERT INTO apply_failures
-                    (job_id, company_name, stage, code, message, detail, created_at)
-                VALUES (?, ?, ?, ?, ?, ?, ?)
+                    (job_id, company_name, stage, code, message, detail, screenshot, created_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
                 """,
-                (job_id, company_name, stage, code, message, detail, now_str()),
+                (job_id, company_name, stage, code, message, detail, screenshot or None, now_str()),
             )
             failure_id = int(cur.lastrowid or 0)
             if job_id:
@@ -469,10 +491,11 @@ class Database:
                     """
                     UPDATE applied_jobs
                     SET fail_count = COALESCE(fail_count, 0) + 1,
-                        fail_stage = ?, fail_code = ?, fail_detail = ?
+                        fail_stage = ?, fail_code = ?, fail_detail = ?,
+                        fail_screenshot = CASE WHEN ? <> '' THEN ? ELSE fail_screenshot END
                     WHERE job_id = ?
                     """,
-                    (stage, code, detail, job_id),
+                    (stage, code, detail, screenshot or "", screenshot or "", job_id),
                 )
         return failure_id
 
@@ -488,6 +511,38 @@ class Database:
             rows = self._conn.execute(
                 "SELECT * FROM apply_failures ORDER BY id DESC LIMIT ?", (limit,)
             ).fetchall()
+        return self._rows(rows)
+
+    # ------------------------------------------------------------------
+    # 人工闸门审计（审批放行/跳过、首次投递验收确认/回滚）
+    # ------------------------------------------------------------------
+    def add_audit(
+        self,
+        action: str,
+        job_id: str | None = None,
+        company_name: str | None = None,
+        job_title: str | None = None,
+        greeting: str = "",
+        actor: str = "",
+        note: str = "",
+    ) -> int:
+        """写一条人工闸门审计记录（审批/验收动作留痕），返回自增 id。"""
+        with self._tx() as cur:
+            cur.execute(
+                """
+                INSERT INTO audit_log
+                    (action, job_id, company_name, job_title, greeting, actor, note, created_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (action, job_id, company_name, job_title, greeting or "", actor or "", note or "", now_str()),
+            )
+            return int(cur.lastrowid or 0)
+
+    def list_audit(self, limit: int = 20) -> list[dict[str, Any]]:
+        """最近 N 条审计记录，新的在前。"""
+        rows = self._conn.execute(
+            "SELECT * FROM audit_log ORDER BY id DESC LIMIT ?", (max(1, int(limit)),)
+        ).fetchall()
         return self._rows(rows)
 
     def get_flag(self, key: str, default: str | None = None) -> str | None:

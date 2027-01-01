@@ -66,3 +66,76 @@ class TestApprovalPayload:
         assert payload["reason"] == "apply_approval"
         assert payload["job_id"] == "j1" and payload["match_score"] == 88
         assert "greeting" in payload and "hint" in payload
+
+
+class TestAuditTrail:
+    def test_approve_writes_audit(self, db, monkeypatch):
+        import graph.workflow as wf_mod
+
+        monkeypatch.setattr(wf_mod, "interrupt", lambda payload: {"action": "approve", "actor": "web"})
+        wf = make_wf("every", db=db)
+        job = {"job_id": "ja", "company_name": "A公司", "job_title": "后端", "greeting": "你好"}
+        out = wf._approve({"current": job})
+        assert out["current_approval"] == "approved"
+        rows = db.list_audit()
+        assert rows[0]["action"] == "approve" and rows[0]["actor"] == "web"
+        assert rows[0]["job_id"] == "ja" and rows[0]["greeting"] == "你好"
+
+    def test_skip_writes_audit(self, db, monkeypatch):
+        import graph.workflow as wf_mod
+
+        monkeypatch.setattr(wf_mod, "interrupt", lambda payload: {"action": "skip", "actor": "cli"})
+        wf = make_wf("every", db=db)
+        db.save_job({"job_id": "jb", "company_name": "B公司", "status": "approved"})
+        out = wf._approve({"current": {"job_id": "jb", "company_name": "B公司", "job_title": "后端"}})
+        assert out["current_approval"] == "skipped"
+        rows = db.list_audit()
+        assert rows[0]["action"] == "skip" and rows[0]["actor"] == "cli"
+
+    def test_review_confirm_and_reject_audit(self, db, monkeypatch):
+        import graph.workflow as wf_mod
+
+        wf = make_wf("off", db=db)
+        job = {"job_id": "jc", "company_name": "C公司", "job_title": "后端", "greeting": "话术"}
+        monkeypatch.setattr(wf_mod, "interrupt", lambda payload: {"action": "confirm", "actor": "web"})
+        wf._review({"current": job})
+        assert db.get_flag("first_apply_reviewed") == "1"
+        assert db.list_audit()[0]["action"] == "confirm"
+
+        db.set_flag("first_apply_reviewed", "")
+        monkeypatch.setattr(wf_mod, "interrupt", lambda payload: {"action": "reject", "actor": "cli"})
+        wf._review({"current": {**job, "job_id": "jd"}})
+        rows = db.list_audit()
+        assert rows[0]["action"] == "reject" and rows[0]["actor"] == "cli"
+        assert rows[0]["job_id"] == "jd"
+
+
+class TestApplyScreenshot:
+    def test_failure_captures_screenshot(self, db):
+        from browser.platform_adapter import ApplyError
+
+        class FakeAdapter:
+            def __init__(self):
+                self.calls = []
+
+            def apply(self, job, greeting):
+                raise ApplyError("未找到按钮", stage="find_chat_button", code="button_missing")
+
+            def capture_failure_screenshot(self, job, stage):
+                self.calls.append((job.get("company_name"), stage))
+                return "shot.png"
+
+        adapter = FakeAdapter()
+        wf = PilotWorkflow(
+            {"dry_run": False, "workflow": {"checkpoint_db": "./data/_unused_ckpt.db"}},
+            db, None, adapter, None, None, profile={},
+        )
+        db.save_job({"job_id": "js", "company_name": "S公司", "status": "approved"})
+        job = {"job_id": "js", "company_name": "S公司", "job_title": "后端", "greeting": "你好"}
+        out = wf._apply({"current": job, "applied": 0})
+        assert out["current_decision"] == "apply_failed"
+        assert adapter.calls == [("S公司", "find_chat_button")]
+        rows = db.list_apply_failures(job_id="js")
+        assert rows[0]["screenshot"] == "shot.png"
+        row = db._conn.execute("SELECT fail_screenshot FROM applied_jobs WHERE job_id='js'").fetchone()
+        assert row["fail_screenshot"] == "shot.png"
