@@ -55,6 +55,7 @@
 
 ```
 .
+├── start.bat                   # Windows 双击启动：起面板 + 自动开浏览器
 ├── main.py                     # CLI 入口（各 Phase 命令）
 ├── requirements.txt
 ├── ROADMAP.md                  # 优化改进方案（P0/P1/P2 与安全边界）
@@ -82,6 +83,8 @@
 ## 快速开始
 
 环境要求：Windows / macOS，Python 3.11+，本机已安装 Chrome。
+
+**Windows 一键启动**：双击项目根目录的 `start.bat`——自动探测 Python、启动面板（`http://127.0.0.1:8765`）并打开浏览器，关掉窗口即停止。命令行方式：
 
 ```bash
 pip install -r requirements.txt
